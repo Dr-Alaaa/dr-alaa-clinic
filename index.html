@@ -172,6 +172,7 @@
         PATIENTS: 'dr_alaa_clinic_patients_v1',
         PATIENTS_BACKUP: 'dr_alaa_clinic_patients_permanent_backup',
         PRODUCTS: 'dr_alaa_clinic_products_v6',
+        PRODUCT_CATEGORIES: 'dr_alaa_clinic_product_categories_v1',
         ORDERS: 'dr_alaa_clinic_orders_v1',
         DIET_TEMPLATES: 'dr_alaa_clinic_diet_templates_v1',
         ADMIN_PASS: 'dr_alaa_clinic_admin_pass_v1',
@@ -1034,6 +1035,7 @@
       const state = {
         patients: [],
         products: [],
+        productCategories: [],
         orders: [],
         dietTemplates: [],
         dietTemplateCategory: 'الكل',
@@ -1094,6 +1096,7 @@
           }).catch(() => {});
 
           subscribeProductsCloud();
+          subscribeProductCategoriesCloud();
 
           if (state.portalMode === 'patient' && state.patientPortalToken) {
             subscribeSinglePatientCloud(state.patientPortalToken);
@@ -1297,6 +1300,41 @@
         if (db && token) db.collection('patients').doc(token).delete().catch(() => {});
       }
 
+      function getAllProductCategories() {
+        const base = Array.isArray(state.productCategories) && state.productCategories.length > 0
+          ? state.productCategories
+          : PRODUCT_CATEGORIES;
+        const set = new Set();
+        base.forEach(c => { const t = String(c || '').trim(); if (t) set.add(t); });
+        (state.products || []).forEach(p => { const t = String(p.category || '').trim(); if (t) set.add(t); });
+        return Array.from(set);
+      }
+
+      function subscribeProductCategoriesCloud() {
+        if (!db) return;
+        try {
+          db.collection('clinic_settings').doc('product_categories').onSnapshot(
+            (docSnap) => {
+              if (docSnap.exists && docSnap.data() && Array.isArray(docSnap.data().list) && docSnap.data().list.length > 0) {
+                state.productCategories = docSnap.data().list;
+                safeSet(STORAGE_KEYS.PRODUCT_CATEGORIES, state.productCategories);
+                render();
+              }
+            },
+            () => {}
+          );
+        } catch (e) {}
+      }
+
+      function saveProductCategoriesToCloud(list) {
+        const clean = Array.from(new Set((list || []).map(x => String(x || '').trim()).filter(Boolean)));
+        state.productCategories = clean.length > 0 ? clean : [...PRODUCT_CATEGORIES];
+        safeSet(STORAGE_KEYS.PRODUCT_CATEGORIES, state.productCategories);
+        if (db) {
+          db.collection('clinic_settings').doc('product_categories').set({ list: state.productCategories, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+        }
+      }
+
       function saveProductToCloud(product) {
         safeSet(STORAGE_KEYS.PRODUCTS, state.products);
         if (db && product && product.id) {
@@ -1352,6 +1390,10 @@
         const savedProducts = safeGet(STORAGE_KEYS.PRODUCTS, null);
         state.products = (Array.isArray(savedProducts) && savedProducts.length > 0) ? savedProducts : createSampleProducts();
         safeSet(STORAGE_KEYS.PRODUCTS, state.products);
+
+        const savedCats = safeGet(STORAGE_KEYS.PRODUCT_CATEGORIES, null);
+        state.productCategories = (Array.isArray(savedCats) && savedCats.length > 0) ? savedCats : [...PRODUCT_CATEGORIES];
+        safeSet(STORAGE_KEYS.PRODUCT_CATEGORIES, state.productCategories);
 
         const savedOrders = safeGet(STORAGE_KEYS.ORDERS, null);
         state.orders = Array.isArray(savedOrders) ? savedOrders : createSampleOrders();
@@ -1859,11 +1901,42 @@
       // =========================================================================
       // CART HELPERS (PATIENT STORE)
       // =========================================================================
+      function getDiscountPercent(product) {
+        const d = Number(product && product.discountPercent) || 0;
+        return Math.max(0, Math.min(90, Math.round(d * 10) / 10));
+      }
+
+      function getDiscountedPrice(basePrice, discountPercent) {
+        const base = Number(basePrice) || 0;
+        const pct = Math.max(0, Math.min(90, Number(discountPercent) || 0));
+        if (base <= 0 || pct <= 0) return roundMoney(base);
+        return roundMoney(base * (1 - pct / 100));
+      }
+
+      function getEffectiveBoxSellPrice(product) {
+        return getDiscountedPrice(product && product.boxSellPrice, getDiscountPercent(product));
+      }
+
+      function getEffectiveStripSellPrice(product) {
+        return getDiscountedPrice(product && product.stripSellPrice, getDiscountPercent(product));
+      }
+
       function getCartTotal() {
         return roundMoney(state.cart.reduce((sum, item) => {
           const p = state.products.find(x => x.id === item.productId);
           if (!p) return sum;
-          return sum + (item.unit === 'box' ? Number(p.boxSellPrice) : Number(p.stripSellPrice)) * item.qty;
+          const unitPrice = item.unit === 'box' ? getEffectiveBoxSellPrice(p) : getEffectiveStripSellPrice(p);
+          return sum + unitPrice * item.qty;
+        }, 0));
+      }
+
+      function getCartSavings() {
+        return roundMoney(state.cart.reduce((sum, item) => {
+          const p = state.products.find(x => x.id === item.productId);
+          if (!p) return sum;
+          const orig = item.unit === 'box' ? (Number(p.boxSellPrice) || 0) : (Number(p.stripSellPrice) || 0);
+          const eff = item.unit === 'box' ? getEffectiveBoxSellPrice(p) : getEffectiveStripSellPrice(p);
+          return sum + Math.max(0, orig - eff) * item.qty;
         }, 0));
       }
 
@@ -1915,7 +1988,7 @@
           if (!p) continue;
           const perBox = Math.max(1, Number(p.stripsPerBox) || 1);
           const stripsUsed = item.qty * (item.unit === 'box' ? perBox : 1);
-          const unitSellPrice = item.unit === 'box' ? Number(p.boxSellPrice) : Number(p.stripSellPrice);
+          const unitSellPrice = item.unit === 'box' ? getEffectiveBoxSellPrice(p) : getEffectiveStripSellPrice(p);
           const unitCostPrice = item.unit === 'box' ? Number(p.boxCostPrice) : getStripCost(p);
 
           p.totalStrips = Math.max(0, p.totalStrips - stripsUsed);
@@ -2378,10 +2451,13 @@
         const lowCount = state.products.filter(p => splitStock(p).isLow).length;
         const unpricedCount = state.products.filter(p => (Number(p.boxSellPrice) || 0) <= 0).length;
         const directSalesCount = state.orders.filter(o => o.isDirectClinicSale && o.status !== 'ملغي').length;
-        const invCategories = ['الكل', ...PRODUCT_CATEGORIES];
+        const allCats = getAllProductCategories();
+        const invCategories = ['الكل', '🔥 العروض والخصومات', ...allCats];
         const q = (state.inventorySearchQuery || '').trim().toLowerCase();
         const filteredProducts = state.products.filter(p => {
-          const matchCat = state.inventoryCategory === 'الكل' || p.category === state.inventoryCategory;
+          const matchCat = state.inventoryCategory === 'الكل'
+            ? true
+            : (state.inventoryCategory === '🔥 العروض والخصومات' ? getDiscountPercent(p) > 0 : p.category === state.inventoryCategory);
           const matchQ = !q ||
             String(p.name || '').toLowerCase().includes(q) ||
             String(p.company || '').toLowerCase().includes(q) ||
@@ -2405,6 +2481,10 @@
                 <button type="button" data-action="open-product-modal" class="btn-primary px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shadow-sm">
                   <i data-lucide="plus-circle" class="w-4 h-4"></i>
                   <span>إضافة صنف جديد</span>
+                </button>
+                <button type="button" data-action="open-category-manager-modal" class="bg-purple-600 hover:bg-purple-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shadow-sm transition">
+                  <i data-lucide="folder-plus" class="w-4 h-4"></i>
+                  <span>إدارة الأقسام (+ قسم جديد)</span>
                 </button>
                 <button type="button" data-action="sync-catalog-cloud" class="bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 transition">
                   <i data-lucide="cloud-upload" class="w-4 h-4"></i>
@@ -2466,10 +2546,13 @@
                 const uLabel = p.unitLabel || 'شريط';
                 const stripCost = getStripCost(p);
                 const hasPrice = (Number(p.boxSellPrice) || 0) > 0;
-                const boxProfit = roundMoney((Number(p.boxSellPrice) || 0) - (Number(p.boxCostPrice) || 0));
-                const stripProfit = roundMoney((Number(p.stripSellPrice) || 0) - stripCost);
+                const discPct = getDiscountPercent(p);
+                const effBoxSell = getEffectiveBoxSellPrice(p);
+                const effStripSell = getEffectiveStripSellPrice(p);
+                const boxProfit = roundMoney(effBoxSell - (Number(p.boxCostPrice) || 0));
+                const stripProfit = roundMoney(effStripSell - stripCost);
                 return `
-                  <div class="bg-white rounded-3xl border-2 ${s.isLow ? 'border-rose-300' : (!hasPrice ? 'border-amber-200' : 'border-slate-200')} overflow-hidden shadow-xs flex flex-col justify-between">
+                  <div class="bg-white rounded-3xl border-2 ${discPct > 0 ? 'border-rose-400 ring-2 ring-rose-500/15' : (s.isLow ? 'border-rose-300' : (!hasPrice ? 'border-amber-200' : 'border-slate-200'))} overflow-hidden shadow-xs flex flex-col justify-between">
                     <div>
                       <div class="relative aspect-[4/3] bg-slate-100 overflow-hidden">
                         <img src="${p.image || BOX_IMAGES.emerald}" alt="${escapeHtml(p.name)}" class="w-full h-full object-cover" />
@@ -2477,8 +2560,9 @@
                           <span class="px-2.5 py-1 rounded-full text-[11px] font-extrabold shadow-xs ${s.isOut ? 'bg-rose-600 text-white' : (s.isLow ? 'bg-amber-500 text-white' : 'bg-emerald-600 text-white')}">
                             ${s.isOut ? 'نفد الرصيد' : (s.isLow ? 'قرب يخلص' : 'متوفر')}
                           </span>
-                          <span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/95 text-slate-800 shadow-xs">${escapeHtml(p.company || p.category)}</span>
+                          <span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/95 text-slate-800 shadow-xs">${escapeHtml(p.category || p.company)}</span>
                         </div>
+                        ${discPct > 0 ? `<span class="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-rose-600 text-white shadow">🔥 ${p.offerLabel ? escapeHtml(p.offerLabel) + ' • ' : ''}خصم ${discPct}%</span>` : ''}
                         ${p.packInfo ? `<span class="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-slate-900/80 text-white">${escapeHtml(p.packInfo)}</span>` : ''}
                       </div>
 
@@ -2519,15 +2603,21 @@
 
                         <!-- Cost / Sell / Profit Breakdown -->
                         ${hasPrice ? `
-                          <div class="rounded-2xl bg-emerald-50/60 border border-emerald-200/70 p-2.5 text-xs space-y-1">
-                            <div class="flex justify-between">
+                          <div class="rounded-2xl ${discPct > 0 ? 'bg-rose-50/60 border-rose-200' : 'bg-emerald-50/60 border-emerald-200/70'} border p-2.5 text-xs space-y-1">
+                            <div class="flex justify-between items-center gap-1">
                               <span class="text-slate-600">العلبة (شراء ← بيع):</span>
-                              <span class="font-extrabold text-slate-900">${p.boxCostPrice} ج ← ${p.boxSellPrice} ج <strong class="text-emerald-700">(+${boxProfit} ج)</strong></span>
+                              <span class="font-extrabold text-slate-900">
+                                ${p.boxCostPrice} ج ← ${discPct > 0 ? `<span class="line-through text-slate-400 font-semibold">${p.boxSellPrice}</span> <span class="text-rose-600">${effBoxSell} ج</span>` : `${p.boxSellPrice} ج`}
+                                <strong class="${boxProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'}">(${boxProfit >= 0 ? '+' : ''}${boxProfit} ج)</strong>
+                              </span>
                             </div>
                             ${allowStrip ? `
-                              <div class="flex justify-between">
+                              <div class="flex justify-between items-center gap-1">
                                 <span class="text-slate-600">الـ${uLabel} (شراء ← بيع):</span>
-                                <span class="font-extrabold text-slate-900">${stripCost} ج ← ${p.stripSellPrice} ج <strong class="text-emerald-700">(+${stripProfit} ج)</strong></span>
+                                <span class="font-extrabold text-slate-900">
+                                  ${stripCost} ج ← ${discPct > 0 ? `<span class="line-through text-slate-400 font-semibold">${p.stripSellPrice}</span> <span class="text-rose-600">${effStripSell} ج</span>` : `${p.stripSellPrice} ج`}
+                                  <strong class="${stripProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'}">(${stripProfit >= 0 ? '+' : ''}${stripProfit} ج)</strong>
+                                </span>
                               </div>
                             ` : ''}
                           </div>
@@ -3585,13 +3675,20 @@
       // DESIGN 3 BOUTIQUE WELLNESS STORE (SHARED FOR REGISTERED PATIENTS & PUBLIC VISITORS)
       function renderPatientStoreDesign3(patient) {
         const isPublic = !patient;
-        const categories = isPublic ? ['الكل', ...PRODUCT_CATEGORIES] : ['الكل', 'موصى به في روشتتك', ...PRODUCT_CATEGORIES];
+        const allCats = getAllProductCategories();
+        const hasAnyOffers = state.products.some(p => getDiscountPercent(p) > 0);
+        const offerTab = hasAnyOffers ? ['🔥 العروض والخصومات'] : [];
+        const categories = isPublic
+          ? ['الكل', ...offerTab, ...allCats]
+          : ['الكل', 'موصى به في روشتتك', ...offerTab, ...allCats];
         const activeCat = categories.includes(state.storeCategory) ? state.storeCategory : 'الكل';
         const q = (state.storeSearchQuery || '').trim().toLowerCase();
         const filtered = state.products.filter(p => {
           const matchCat = activeCat === 'الكل'
             ? true
-            : (activeCat === 'موصى به في روشتتك' ? isProductPrescribedForPatient(p, patient) : p.category === activeCat);
+            : (activeCat === 'موصى به في روشتتك'
+                ? isProductPrescribedForPatient(p, patient)
+                : (activeCat === '🔥 العروض والخصومات' ? getDiscountPercent(p) > 0 : p.category === activeCat));
           const matchQ = !q ||
             String(p.name || '').toLowerCase().includes(q) ||
             String(p.company || '').toLowerCase().includes(q) ||
@@ -3655,12 +3752,17 @@
                   const defaultUnit = allowStrip ? (s.boxes > 0 ? 'box' : 'strip') : 'box';
                   const chosen = allowStrip ? (state.unitChoice[p.id] || defaultUnit) : 'box';
                   const qty = getCartItemQty(p.id, chosen);
-                  const price = chosen === 'box' ? (Number(p.boxSellPrice) || 0) : (Number(p.stripSellPrice) || 0);
+                  const discPct = getDiscountPercent(p);
+                  const effBoxPrice = getEffectiveBoxSellPrice(p);
+                  const effStripPrice = getEffectiveStripSellPrice(p);
+                  const origPrice = chosen === 'box' ? (Number(p.boxSellPrice) || 0) : (Number(p.stripSellPrice) || 0);
+                  const price = chosen === 'box' ? effBoxPrice : effStripPrice;
+                  const savedAmt = roundMoney(Math.max(0, origPrice - price));
                   const canAdd = hasPrice && (chosen === 'box' ? s.boxes > 0 : s.totalStrips > 0);
                   const waAskUrl = `https://wa.me/${CLINIC.whatsappIntl}?text=${encodeURIComponent(`أهلاً د/ الاء، أرغب في الاستفسار عن سعر وتوفر منتج: ${p.name}`)}`;
 
                   return `
-                    <div class="bg-white rounded-3xl border ${prescribed ? 'border-emerald-400 ring-2 ring-emerald-500/20' : 'border-slate-200'} overflow-hidden shadow-sm flex flex-col justify-between">
+                    <div class="bg-white rounded-3xl border ${discPct > 0 ? 'border-rose-300 ring-2 ring-rose-500/15' : (prescribed ? 'border-emerald-400 ring-2 ring-emerald-500/20' : 'border-slate-200')} overflow-hidden shadow-sm flex flex-col justify-between">
                       <div>
                         <div class="relative aspect-[4/3] bg-slate-100 overflow-hidden">
                           <img src="${p.image || BOX_IMAGES.emerald}" alt="${escapeHtml(p.name)}" class="w-full h-full object-cover" />
@@ -3671,8 +3773,13 @@
                                 موصى به في روشتتك
                               </span>
                             ` : ''}
-                            ${p.company ? `<span class="px-2.5 py-1 rounded-full bg-white/95 text-slate-800 text-[11px] font-bold shadow-xs">${escapeHtml(p.company)}</span>` : ''}
+                            ${p.category ? `<span class="px-2.5 py-1 rounded-full bg-white/95 text-slate-800 text-[11px] font-bold shadow-xs">${escapeHtml(p.category)}</span>` : ''}
                           </div>
+                          ${discPct > 0 ? `
+                            <span class="absolute top-2.5 left-2.5 px-3 py-1 rounded-full bg-gradient-to-l from-rose-600 to-amber-500 text-white text-[11px] font-extrabold shadow-md">
+                              🔥 ${p.offerLabel ? escapeHtml(p.offerLabel) + ' • ' : ''}خصم ${discPct}%
+                            </span>
+                          ` : ''}
                           ${p.packInfo ? `<span class="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-slate-900/80 text-white text-[10px] font-bold">${escapeHtml(p.packInfo)}</span>` : ''}
                           ${s.isOut ? `<span class="absolute inset-0 bg-slate-900/55 flex items-center justify-center text-white font-extrabold text-sm">غير متوفر حالياً</span>` : ''}
                         </div>
@@ -3694,17 +3801,17 @@
                             <div class="grid grid-cols-2 gap-2">
                               <button type="button" data-action="select-store-unit" data-id="${p.id}" data-unit="box" class="p-2.5 rounded-2xl border-2 text-right transition ${chosen === 'box' ? 'border-emerald-600 bg-emerald-50/70' : 'border-slate-200 bg-white'}">
                                 <span class="block text-xs font-extrabold text-slate-800">📦 علبة كاملة</span>
-                                <span class="block text-[11px] text-slate-500">${p.stripsPerBox} ${uLabel} • <strong class="text-emerald-700">${p.boxSellPrice} ج</strong></span>
+                                <span class="block text-[11px] text-slate-500">${p.stripsPerBox} ${uLabel} • ${discPct > 0 ? `<span class="line-through text-slate-400">${p.boxSellPrice}</span> <strong class="text-rose-600">${effBoxPrice} ج</strong>` : `<strong class="text-emerald-700">${p.boxSellPrice} ج</strong>`}</span>
                               </button>
                               <button type="button" data-action="select-store-unit" data-id="${p.id}" data-unit="strip" class="p-2.5 rounded-2xl border-2 text-right transition ${chosen === 'strip' ? 'border-sky-600 bg-sky-50/70' : 'border-slate-200 bg-white'}">
                                 <span class="block text-xs font-extrabold text-slate-800">💊 ${uLabel} واحد</span>
-                                <span class="block text-[11px] text-slate-500">${uLabel} مفرد • <strong class="text-sky-700">${p.stripSellPrice} ج</strong></span>
+                                <span class="block text-[11px] text-slate-500">${uLabel} مفرد • ${discPct > 0 ? `<span class="line-through text-slate-400">${p.stripSellPrice}</span> <strong class="text-rose-600">${effStripPrice} ج</strong>` : `<strong class="text-sky-700">${p.stripSellPrice} ج</strong>`}</span>
                               </button>
                             </div>
                           ` : `
                             <div class="p-2.5 rounded-2xl border-2 border-emerald-600 bg-emerald-50/60 flex items-center justify-between">
                               <span class="text-xs font-extrabold text-slate-800">📦 العبوة الكاملة</span>
-                              <span class="text-xs font-extrabold text-emerald-700">${p.boxSellPrice} ج.م</span>
+                              <span class="text-xs font-extrabold">${discPct > 0 ? `<span class="line-through text-slate-400 ml-1">${p.boxSellPrice} ج</span><span class="text-rose-600">${effBoxPrice} ج.م</span>` : `<span class="text-emerald-700">${p.boxSellPrice} ج.م</span>`}</span>
                             </div>
                           `) : `
                             <div class="p-2.5 rounded-2xl bg-slate-50 border border-slate-200 text-center text-xs font-bold text-slate-600">
@@ -3716,7 +3823,13 @@
 
                       <div class="px-4 pb-4 pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
                         ${hasPrice ? `
-                          <span class="text-base font-extrabold text-slate-900">${price} <span class="text-xs font-semibold text-slate-500">ج.م</span></span>
+                          <div class="flex flex-col">
+                            <div class="flex items-baseline gap-1.5">
+                              <span class="text-lg font-extrabold ${discPct > 0 ? 'text-rose-600' : 'text-slate-900'}">${price} <span class="text-xs font-semibold text-slate-500">ج.م</span></span>
+                              ${discPct > 0 ? `<span class="text-xs font-bold text-slate-400 line-through">${origPrice} ج</span>` : ''}
+                            </div>
+                            ${discPct > 0 && savedAmt > 0 ? `<span class="text-[10px] font-extrabold text-emerald-700">🎉 وفّر ${savedAmt} ج.م (${discPct}%)</span>` : ''}
+                          </div>
                           ${qty > 0 ? `
                             <div class="inline-flex items-center gap-2 bg-slate-900 text-white rounded-xl px-2 py-1">
                               <button type="button" data-action="store-cart-delta" data-id="${p.id}" data-unit="${chosen}" data-delta="1" class="w-7 h-7 rounded-lg bg-emerald-500 font-bold">+</button>
@@ -3745,7 +3858,10 @@
             <div class="bg-white rounded-2xl border-2 border-emerald-500 p-4 sm:p-5 shadow-md space-y-4">
               <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
                 <div class="space-y-1">
-                  <p class="text-sm font-extrabold text-slate-900">ملخص سلة طلبك (${cartCount} صنف) — الإجمالي: <span class="text-emerald-700">${cartTotal} ج.م</span></p>
+                  <p class="text-sm font-extrabold text-slate-900">
+                    ملخص سلة طلبك (${cartCount} صنف) — الإجمالي: <span class="text-emerald-700">${cartTotal} ج.م</span>
+                    ${getCartSavings() > 0 ? `<span class="mr-2 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] bg-rose-100 text-rose-700 font-extrabold">🎉 وفّرتِ ${getCartSavings()} ج.م خصم</span>` : ''}
+                  </p>
                   <p class="text-xs text-slate-500">
                     ${state.cart.length === 0
                       ? 'اختاري الأدوية أو المكملات المطلوبة بالعلبة أو بالشريط.'
@@ -3947,10 +4063,12 @@
                 <input name="packInfo" type="text" value="${escapeHtml(p.packInfo || '')}" placeholder="مثال: 30 كبسولة • 5 شرايط" class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm" />
               </div>
               <div>
-                <label class="block text-xs font-bold text-slate-700 mb-1">التصنيف بالستور</label>
-                <select name="category" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white">
-                  ${PRODUCT_CATEGORIES.map(c => `<option value="${c}" ${p.category === c ? 'selected' : ''}>${c}</option>`).join('')}
+                <label class="block text-xs font-bold text-slate-700 mb-1">القسم / التصنيف بالستور</label>
+                <select id="productCategorySelect" name="category" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white font-bold">
+                  ${getAllProductCategories().map(c => `<option value="${escapeHtml(c)}" ${p.category === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+                  <option value="__new_category__">➕ إضافة قسم جديد (مثل: مكملات غذائية / فيتامينات)...</option>
                 </select>
+                <input id="newCategoryInlineInput" name="newCategoryName" type="text" placeholder="اكتبي اسم القسم الجديد هنا..." class="hidden mt-2 w-full rounded-xl border-2 border-purple-400 bg-purple-50/40 px-3 py-2 text-xs sm:text-sm font-bold" />
               </div>
               <div class="sm:col-span-2">
                 <label class="block text-xs font-bold text-slate-700 mb-1">عنوان مختصر تحت اسم الصنف</label>
@@ -3974,22 +4092,53 @@
               <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div>
                   <label class="block text-[11px] font-bold text-slate-700 mb-1">عدد الشرايط/العلبة *</label>
-                  <input name="stripsPerBox" type="number" min="1" max="30" required value="${p.stripsPerBox || 1}" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
+                  <input id="pmStripsPerBox" name="stripsPerBox" type="number" min="1" max="30" required value="${p.stripsPerBox || 1}" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
                 </div>
                 <div>
                   <label class="block text-[11px] font-bold text-slate-700 mb-1">شراء العلبة (تكلفة) *</label>
-                  <input name="boxCostPrice" type="number" step="0.5" min="0" required value="${p.boxCostPrice}" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
+                  <input id="pmBoxCostPrice" name="boxCostPrice" type="number" step="0.5" min="0" required value="${p.boxCostPrice}" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
                 </div>
                 <div>
-                  <label class="block text-[11px] font-bold text-slate-700 mb-1">بيع العلبة للجمهور *</label>
-                  <input name="boxSellPrice" type="number" step="0.5" min="0" required value="${p.boxSellPrice}" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
+                  <label class="block text-[11px] font-bold text-slate-700 mb-1">بيع العلبة (قبل الخصم) *</label>
+                  <input id="pmBoxSellPrice" name="boxSellPrice" type="number" step="0.5" min="0" required value="${p.boxSellPrice}" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
                 </div>
                 <div>
-                  <label class="block text-[11px] font-bold text-slate-700 mb-1">بيع الشريط للجمهور *</label>
-                  <input name="stripSellPrice" type="number" step="0.5" min="0" required value="${p.stripSellPrice}" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
+                  <label class="block text-[11px] font-bold text-slate-700 mb-1">بيع الشريط (قبل الخصم) *</label>
+                  <input id="pmStripSellPrice" name="stripSellPrice" type="number" step="0.5" min="0" required value="${p.stripSellPrice}" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
                 </div>
               </div>
               <input name="unitLabel" type="hidden" value="${escapeHtml(p.unitLabel || 'شريط')}" />
+            </div>
+
+            <!-- Offers & Discount Percentage -->
+            <div class="rounded-2xl bg-gradient-to-l from-rose-50 via-amber-50/60 to-white border-2 border-rose-200 p-4 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h4 class="text-xs font-extrabold text-rose-900">🔥 العروض والخصومات (اختياري)</h4>
+                <div class="flex flex-wrap gap-1">
+                  ${[0, 10, 15, 20, 25, 30].map(pct => `<button type="button" data-action="set-quick-discount" data-pct="${pct}" class="px-2 py-0.5 rounded-lg text-[11px] font-extrabold border border-rose-200 bg-white hover:bg-rose-600 hover:text-white text-rose-700 transition">${pct === 0 ? 'بدون' : pct + '%'}</button>`).join('')}
+                </div>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-700 mb-1">نسبة الخصم (%) من إجمالي السعر</label>
+                  <input id="pmDiscountPercent" name="discountPercent" type="number" min="0" max="90" step="1" value="${getDiscountPercent(p)}" class="w-full rounded-xl border border-rose-300 bg-white px-3 py-2 text-sm font-extrabold text-rose-700" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-700 mb-1">عنوان العرض على الكارت (اختياري)</label>
+                  <input name="offerLabel" type="text" value="${escapeHtml(p.offerLabel || '')}" placeholder="مثال: عرض خاص / لفترة محدودة" class="w-full rounded-xl border border-rose-200 bg-white px-3 py-2 text-sm" />
+                </div>
+              </div>
+              <div id="productDiscountPreview" class="rounded-xl bg-white border border-rose-200 px-3.5 py-2.5 text-xs text-slate-700">
+                ${(() => {
+                  const pct = getDiscountPercent(p);
+                  const effB = getEffectiveBoxSellPrice(p);
+                  const effS = getEffectiveStripSellPrice(p);
+                  const profB = roundMoney(effB - (Number(p.boxCostPrice) || 0));
+                  return pct > 0
+                    ? `✨ <strong>بعد خصم ${pct}%:</strong> العلبة <span class="line-through text-slate-400">${p.boxSellPrice}</span> ← <strong class="text-rose-600">${effB} ج.م</strong> (مكسبك الصافي: <strong class="${profB >= 0 ? 'text-emerald-700' : 'text-rose-700'}">${profB} ج</strong>) • الشريط <span class="line-through text-slate-400">${p.stripSellPrice}</span> ← <strong class="text-rose-600">${effS} ج.م</strong>`
+                    : `أدخلي نسبة خصم (مثال: 15%) ليظهر السعر قبل وبعد الخصم بشكل احترافي في الستور.`;
+                })()}
+              </div>
             </div>
 
             <!-- Stock Quantities -->
@@ -4038,6 +4187,60 @@
         `);
       }
 
+      function updateProductDiscountPreview() {
+        const boxEl = document.getElementById('productDiscountPreview');
+        if (!boxEl) return;
+        const cost = Number(document.getElementById('pmBoxCostPrice')?.value) || 0;
+        const boxSell = Number(document.getElementById('pmBoxSellPrice')?.value) || 0;
+        const stripSell = Number(document.getElementById('pmStripSellPrice')?.value) || 0;
+        const pct = Math.max(0, Math.min(90, Number(document.getElementById('pmDiscountPercent')?.value) || 0));
+        if (pct <= 0) {
+          boxEl.innerHTML = 'أدخلي نسبة خصم (مثال: 15%) ليظهر السعر قبل وبعد الخصم بشكل احترافي في الستور.';
+          return;
+        }
+        const effB = getDiscountedPrice(boxSell, pct);
+        const effS = getDiscountedPrice(stripSell, pct);
+        const profB = roundMoney(effB - cost);
+        boxEl.innerHTML = `✨ <strong>بعد خصم ${pct}%:</strong> العلبة <span class="line-through text-slate-400">${boxSell}</span> ← <strong class="text-rose-600">${effB} ج.م</strong> (مكسبك الصافي: <strong class="${profB >= 0 ? 'text-emerald-700' : 'text-rose-700'}">${profB} ج</strong>) • الشريط <span class="line-through text-slate-400">${stripSell}</span> ← <strong class="text-rose-600">${effS} ج.م</strong>`;
+      }
+
+      function openCategoryManagerModal() {
+        const cats = getAllProductCategories();
+        openModal(`
+          <div class="px-6 py-4 bg-purple-700 text-white flex items-center justify-between">
+            <h3 class="font-extrabold text-base">إدارة أقسام الأدوية والمكملات بالستور</h3>
+            <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+          <div class="p-6 space-y-5 max-h-[82vh] overflow-y-auto">
+            <form id="addCategoryForm" class="flex flex-col sm:flex-row gap-2">
+              <input id="newCategoryNameInput" name="categoryName" type="text" required placeholder="اسم القسم الجديد (مثال: المكملات الغذائية، فيتامينات، أعشاب)..." class="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-bold" />
+              <button type="submit" class="bg-purple-600 hover:bg-purple-700 text-white px-5 py-2.5 rounded-xl text-sm font-extrabold shrink-0">+ إضافة القسم</button>
+            </form>
+
+            <div class="space-y-2">
+              <h4 class="text-xs font-extrabold text-slate-600">الأقسام الحالية (${cats.length})</h4>
+              <div class="space-y-2">
+                ${cats.map(cat => {
+                  const count = state.products.filter(p => p.category === cat).length;
+                  const isDefault = PRODUCT_CATEGORIES.includes(cat);
+                  return `
+                    <div class="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5">
+                      <div class="flex items-center gap-2">
+                        <span class="font-extrabold text-slate-800 text-sm">${escapeHtml(cat)}</span>
+                        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-white border border-slate-200 text-slate-600">${count} صنف</span>
+                      </div>
+                      ${!isDefault && count === 0
+                        ? `<button type="button" data-action="delete-product-category" data-cat="${escapeHtml(cat)}" class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-bold">حذف</button>`
+                        : `<span class="text-[11px] text-slate-400 font-semibold">${isDefault ? 'أساسي' : 'يحتوي على أصناف'}</span>`}
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          </div>
+        `);
+      }
+
       function openDirectSaleModal(preselectedProductId) {
         const available = state.products.filter(p => (Number(p.totalStrips) || 0) > 0);
         if (available.length === 0) {
@@ -4048,7 +4251,7 @@
         const allowStrip = selectedProd.allowStripSale !== false && (Number(selectedProd.stripsPerBox) || 1) > 1;
         const s = splitStock(selectedProd);
         const defaultUnit = (s.boxes > 0 || !allowStrip) ? 'box' : 'strip';
-        const defaultPrice = defaultUnit === 'box' ? (Number(selectedProd.boxSellPrice) || 0) : (Number(selectedProd.stripSellPrice) || 0);
+        const defaultPrice = defaultUnit === 'box' ? getEffectiveBoxSellPrice(selectedProd) : getEffectiveStripSellPrice(selectedProd);
 
         openModal(`
           <div class="px-6 py-4 bg-amber-500 text-white flex items-center justify-between">
@@ -4833,6 +5036,18 @@
           if (target) deletePatientFromCloud(target.token);
           state.selectedPatientId = null; closeModal(); showToast('تم حذف الملف', 'info'); render();
         } else if (action === 'open-product-modal') openProductModal(null);
+        else if (action === 'open-category-manager-modal') openCategoryManagerModal();
+        else if (action === 'delete-product-category') {
+          const targetCat = btn.dataset.cat;
+          const nextList = getAllProductCategories().filter(c => c !== targetCat);
+          saveProductCategoriesToCloud(nextList);
+          showToast(`تم حذف القسم "${targetCat}"`, 'info');
+          openCategoryManagerModal();
+          render();
+        } else if (action === 'set-quick-discount') {
+          const inp = document.getElementById('pmDiscountPercent');
+          if (inp) { inp.value = btn.dataset.pct || '0'; updateProductDiscountPreview(); }
+        }
         else if (action === 'edit-product') {
           const prod = state.products.find(x => x.id === btn.dataset.id);
           if (prod) openProductModal(prod);
@@ -4969,6 +5184,8 @@
           updateDirectSalePreview();
         } else if (e.target.id === 'directSalePriceInput') {
           updateDirectSalePreview();
+        } else if (['pmBoxCostPrice', 'pmBoxSellPrice', 'pmStripSellPrice', 'pmDiscountPercent'].includes(e.target.id)) {
+          updateProductDiscountPreview();
         } else if (e.target.id === 'patientHeightInput' || e.target.id === 'patientInitWeightInput') {
           const form = document.getElementById('patientForm');
           const hint = document.getElementById('idealWeightLiveHint');
@@ -5057,6 +5274,12 @@
               timingSel.innerHTML = opts.map(t => `<option value="${escapeHtml(t)}">⏰ ${escapeHtml(t)}</option>`).join('') + `<option value="__custom__">✍️ كتابة موعد / جرعة مخصصة...</option>`;
             }
             if (customWrap) customWrap.classList.add('hidden');
+          }
+        } else if (e.target.id === 'productCategorySelect') {
+          const inp = document.getElementById('newCategoryInlineInput');
+          if (inp) {
+            if (e.target.value === '__new_category__') { inp.classList.remove('hidden'); inp.focus(); }
+            else inp.classList.add('hidden');
           }
         } else if (e.target.id === 'prescribeTimingSelect') {
           const customWrap = document.getElementById('prescribeCustomTimingWrap');
@@ -5147,12 +5370,31 @@
             state.isAdminAuthenticated = true; safeSet(STORAGE_KEYS.ADMIN_SESSION, true);
             showToast('مرحباً بكِ يا دكتورة الاء', 'success'); render();
           }
+        } else if (form.id === 'addCategoryForm') {
+          const inp = document.getElementById('newCategoryNameInput');
+          const name = String(inp ? inp.value : '').trim();
+          if (!name) return;
+          const existing = getAllProductCategories();
+          if (existing.includes(name)) { showToast('هذا القسم موجود بالفعل', 'warning'); return; }
+          saveProductCategoriesToCloud([...existing, name]);
+          showToast(`تمت إضافة القسم الجديد "${name}" بنجاح ✅`, 'success');
+          openCategoryManagerModal();
+          render();
         } else if (form.id === 'productForm') {
           const fd = new FormData(form);
           const editId = form.dataset.editId;
           const stripsPerBox = Math.max(1, Number(fd.get('stripsPerBox')) || 1);
           const boxes = Math.max(0, Number(fd.get('boxes')) || 0);
           const remStrips = Math.max(0, Number(fd.get('remStrips')) || 0);
+          let chosenCategory = String(fd.get('category') || 'Golden Line').trim();
+          if (chosenCategory === '__new_category__') {
+            const customCat = String(fd.get('newCategoryName') || '').trim();
+            if (!customCat) { showToast('يرجى كتابة اسم القسم الجديد', 'warning'); return; }
+            chosenCategory = customCat;
+            saveProductCategoriesToCloud([...getAllProductCategories(), customCat]);
+          }
+          const discountPercent = Math.max(0, Math.min(90, Number(fd.get('discountPercent')) || 0));
+          const offerLabel = String(fd.get('offerLabel') || '').trim();
           const payload = {
             id: editId || generateId('MED'),
             name: String(fd.get('name') || '').trim(),
@@ -5160,7 +5402,7 @@
             packInfo: String(fd.get('packInfo') || '').trim(),
             subtitle: String(fd.get('subtitle') || '').trim(),
             benefits: String(fd.get('benefits') || '').trim(),
-            category: String(fd.get('category') || 'Golden Line'),
+            category: chosenCategory,
             image: state.tempUploadedImage || BOX_IMAGES.emerald,
             stripsPerBox,
             allowStripSale: fd.get('allowStripSale') === 'on',
@@ -5169,7 +5411,9 @@
             lowStockStrips: Math.max(1, Number(fd.get('lowStockStrips')) || 5),
             boxCostPrice: roundMoney(fd.get('boxCostPrice')),
             boxSellPrice: roundMoney(fd.get('boxSellPrice')),
-            stripSellPrice: roundMoney(fd.get('stripSellPrice'))
+            stripSellPrice: roundMoney(fd.get('stripSellPrice')),
+            discountPercent,
+            offerLabel
           };
           if (editId) {
             const idx = state.products.findIndex(x => x.id === editId);
