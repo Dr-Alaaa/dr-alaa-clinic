@@ -3,6 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#047857" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="عيادة د/ آلاء إسماعيل" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%23047857'/%3E%3Cpath d='M62 96C38 96 28 74 36 52C44 30 68 24 94 24C94 52 88 96 62 96Z' fill='%2334d399'/%3E%3Cpath d='M36 96C48 76 62 60 80 44' stroke='%23ffffff' stroke-width='7' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
   <title>عيادة د/ الاء اسماعيل | نظام إدارة ومتابعة التغذية العلاجية وستور الأدوية</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
@@ -173,6 +178,7 @@
         PATIENTS_BACKUP: 'dr_alaa_clinic_patients_permanent_backup',
         PRODUCTS: 'dr_alaa_clinic_products_v6',
         PRODUCT_CATEGORIES: 'dr_alaa_clinic_product_categories_v1',
+        BUNDLES: 'dr_alaa_clinic_bundles_v1',
         ORDERS: 'dr_alaa_clinic_orders_v1',
         DIET_TEMPLATES: 'dr_alaa_clinic_diet_templates_v1',
         ADMIN_PASS: 'dr_alaa_clinic_admin_pass_v1',
@@ -1036,6 +1042,9 @@
         patients: [],
         products: [],
         productCategories: [],
+        bundles: [],
+        tempInBodyPhoto: null,
+        deferredInstallPrompt: null,
         orders: [],
         dietTemplates: [],
         dietTemplateCategory: 'الكل',
@@ -1097,6 +1106,7 @@
 
           subscribeProductsCloud();
           subscribeProductCategoriesCloud();
+          subscribeBundlesCloud();
 
           if (state.portalMode === 'patient' && state.patientPortalToken) {
             subscribeSinglePatientCloud(state.patientPortalToken);
@@ -1120,6 +1130,11 @@
           payments: Array.isArray(raw.payments) ? raw.payments : [],
           followUps: Array.isArray(raw.followUps) ? raw.followUps : [],
           dietPlans: Array.isArray(raw.dietPlans) ? raw.dietPlans : [],
+          dailyLogs: (raw.dailyLogs && typeof raw.dailyLogs === 'object') ? raw.dailyLogs : {},
+          inbodyLogs: Array.isArray(raw.inbodyLogs) ? raw.inbodyLogs : [],
+          labTests: Array.isArray(raw.labTests) ? raw.labTests : [],
+          activityLevel: raw.activityLevel || 'light',
+          referralCount: Number(raw.referralCount) || 0,
           subscriptionDays: Number(raw.subscriptionDays) || 7
         };
       }
@@ -1335,6 +1350,59 @@
         }
       }
 
+      function createDefaultBundles() {
+        return [
+          {
+            id: 'BND-1',
+            title: 'كورس التخسيس المكثف (شهر كامل)',
+            subtitle: 'سد شهية قوي + حرق دهون عنيدة + دعم الطاقة',
+            itemsText: 'علبة Active Pro Cap (30 كبسولة) + عبوة DS Cafe Green Coffee',
+            originalPrice: 950,
+            bundlePrice: 820,
+            badge: 'الأكثر طلباً'
+          },
+          {
+            id: 'BND-2',
+            title: 'باقة كسر ثبات الوزن ونحت القوام',
+            subtitle: 'تركيبة متكاملة لرفع معدل الحرق وتقليل المقاسات',
+            itemsText: 'علبة Meso-oral + علبة Konjac ألياف طبيعية',
+            originalPrice: 1050,
+            bundlePrice: 890,
+            badge: 'وفر 160 ج'
+          }
+        ];
+      }
+
+      function subscribeBundlesCloud() {
+        if (!db) return;
+        try {
+          db.collection('store_bundles').onSnapshot(
+            (snapshot) => {
+              const list = [];
+              snapshot.forEach(doc => { const d = doc.data(); if (d) list.push({ ...d, id: d.id || doc.id }); });
+              if (list.length > 0) {
+                state.bundles = list;
+                safeSet(STORAGE_KEYS.BUNDLES, state.bundles);
+                render();
+              }
+            },
+            () => {}
+          );
+        } catch (e) {}
+      }
+
+      function saveBundleToCloud(bundle) {
+        safeSet(STORAGE_KEYS.BUNDLES, state.bundles);
+        if (db && bundle && bundle.id) {
+          db.collection('store_bundles').doc(bundle.id).set(bundle, { merge: true }).catch(() => {});
+        }
+      }
+
+      function deleteBundleFromCloud(bundleId) {
+        safeSet(STORAGE_KEYS.BUNDLES, state.bundles);
+        if (db && bundleId) db.collection('store_bundles').doc(bundleId).delete().catch(() => {});
+      }
+
       function saveProductToCloud(product) {
         safeSet(STORAGE_KEYS.PRODUCTS, state.products);
         if (db && product && product.id) {
@@ -1394,6 +1462,29 @@
         const savedCats = safeGet(STORAGE_KEYS.PRODUCT_CATEGORIES, null);
         state.productCategories = (Array.isArray(savedCats) && savedCats.length > 0) ? savedCats : [...PRODUCT_CATEGORIES];
         safeSet(STORAGE_KEYS.PRODUCT_CATEGORIES, state.productCategories);
+
+        const savedBundles = safeGet(STORAGE_KEYS.BUNDLES, null);
+        state.bundles = (Array.isArray(savedBundles) && savedBundles.length > 0) ? savedBundles : createDefaultBundles();
+        safeSet(STORAGE_KEYS.BUNDLES, state.bundles);
+
+        // Setup dynamic PWA Web App Manifest
+        try {
+          const manifestObj = {
+            name: 'عيادة د/ آلاء إسماعيل للتغذية العلاجية',
+            short_name: 'د/ آلاء إسماعيل',
+            start_url: window.location.href.split('#')[0],
+            display: 'standalone',
+            background_color: '#f8fafc',
+            theme_color: '#047857',
+            dir: 'rtl',
+            lang: 'ar'
+          };
+          const mBlob = new Blob([JSON.stringify(manifestObj)], { type: 'application/manifest+json' });
+          const mLink = document.createElement('link');
+          mLink.rel = 'manifest';
+          mLink.href = URL.createObjectURL(mBlob);
+          document.head.appendChild(mLink);
+        } catch (e) {}
 
         const savedOrders = safeGet(STORAGE_KEYS.ORDERS, null);
         state.orders = Array.isArray(savedOrders) ? savedOrders : createSampleOrders();
@@ -1627,6 +1718,151 @@
             `بانتظار قياساتكِ يا بطلة 💚`;
         }
         return `https://wa.me/${formatPhoneForWhatsApp(patient.phone)}?text=${encodeURIComponent(msg)}`;
+      }
+
+      const EGYPTIAN_FOOD_EXCHANGES = [
+        {
+          category: 'بدائل البروتين (الغداء والعشاء)',
+          color: 'emerald',
+          items: [
+            { main: 'ربع فرخة مشوية أو مسلوقة (150 جم)', swap: '2 قطعة لحم أحمر مشوي (120 جم) أو علبة تونة مصفاة أو سمكة مشوية متوسطة أو 2 بيضة مسلوقة + 100 جم جبنة قريش' },
+            { main: '2 بيضة مسلوقة أو أومليت', swap: '100 جم جبنة قريش أو 4 ملاعق فول بالليمون أو 2 شريحة تركي مدخن أو علبة تونة صغيرة' },
+            { main: 'علبة تونة مصفاة من الزيت', swap: '150 جم صدور فراخ مشوية أو 200 جم سمك بلطي مشوي أو 150 جم جمبري مشوي' }
+          ]
+        },
+        {
+          category: 'بدائل النشويات (نفس السعرات)',
+          color: 'amber',
+          items: [
+            { main: 'نصف رغيف بلدي', swap: '2 شريحة توست أسمر أو 4 ملاعق أرز/مكرونة مسلوقة أو ثمرة بطاطس مسلوقة متوسطة أو 4 ملاعق فريك أو شوفان' },
+            { main: '5 ملاعق أرز مسلوق', swap: '5 ملاعق مكرونة أو فريك أو كينوا أو نصف رغيف بلدي + طبق سلطة أو بطاطا مشوية متوسطة' },
+            { main: '4 ملاعق شوفان', swap: 'نصف رغيف بلدي أو 2 شريحة توست أسمر أو ثمرة بطاطا مشوية صغيرة' }
+          ]
+        },
+        {
+          category: 'بدائل الإفطار والجبن',
+          color: 'sky',
+          items: [
+            { main: '100 جم جبنة قريش', swap: '2 ملعقة كبيرة لبنة لايت أو 2 شريحة جبنة بيضاء لايت ملح خفيف أو 4 ملاعق فول بدون زيت' },
+            { main: 'كوب زبادي لايت', swap: 'كوب لبن رايب خالي الدسم أو كوب حليب خالي الدسم (200 مل)' }
+          ]
+        },
+        {
+          category: 'بدائل الفاكهة والسناكس',
+          color: 'purple',
+          items: [
+            { main: 'ثمرة تفاح أو كمثرى', swap: 'ثمرة برتقال أو 2 يوسفي أو 2 جوافة أو 6 حبات فراولة أو شريحة بطيخ/كنتالوب أو 2 ثمرة كيوي' },
+            { main: 'قبضة مكسرات نية (10 حبات لوز)', swap: 'ملعقة صغيرة زبدة فول سوداني طبيعي أو كوب ترمس مسلوق أو كوب فشار بدون زيت' }
+          ]
+        },
+        {
+          category: 'بدائل الدهون الصحية',
+          color: 'teal',
+          items: [
+            { main: 'ملعقة صغيرة زيت زيتون', swap: '5 حبات زيتون أخضر أو ربع ثمرة أفوكادو أو ملعقة صغيرة طحينة خام أو 6 حبات لوز ني' }
+          ]
+        }
+      ];
+
+      const LAB_TEST_PRESETS = [
+        { name: 'غدة درقية (TSH)', unit: 'mIU/L' },
+        { name: 'مقاومة إنسولين (HOMA-IR)', unit: 'Index' },
+        { name: 'فيتامين د (Vitamin D)', unit: 'ng/mL' },
+        { name: 'سكر تراكمي (HbA1c)', unit: '%' },
+        { name: 'صورة دم كاملة (CBC / Hb)', unit: 'g/dL' },
+        { name: 'مخزون الحديد (Ferritin)', unit: 'ng/mL' },
+        { name: 'كوليسترول ودهون ثلاثية', unit: 'mg/dL' }
+      ];
+
+      function calculateClinicalNutritionNeeds(patient) {
+        const w = getCurrentWeight(patient) || Number(patient.initialWeight) || 0;
+        const h = Number(patient.height) || 0;
+        const age = Number(patient.age) || 25;
+        if (!w || !h) return null;
+        const isMale = String(patient.gender || '').trim() === 'ذكر';
+        // Mifflin-St Jeor Equation
+        const bmr = Math.round(10 * w + 6.25 * h - 5 * age + (isMale ? 5 : -161));
+        const actMap = { sedentary: 1.2, light: 1.375, moderate: 1.55, active: 1.725 };
+        const actFactor = actMap[patient.activityLevel || 'light'] || 1.375;
+        const tdee = Math.round(bmr * actFactor);
+        const isSlimming = patient.type === 'تخسيس';
+        const targetCalories = isSlimming ? Math.max(1150, tdee - 500) : (tdee + 400);
+        const waterLiters = Math.round(Math.max(2.0, w * 0.035) * 10) / 10;
+        const proteinGrams = Math.round(w * (isSlimming ? 1.2 : 1.5));
+        return { bmr, tdee, targetCalories, waterLiters, proteinGrams };
+      }
+
+      function getPatientReferralCode(patient) {
+        const suffix = String(patient.token || patient.id || '1000').replace(/[^A-Z0-9]/gi, '').slice(-4).toUpperCase();
+        return `ALAA-${suffix}`;
+      }
+
+      function getDailyAdherenceStats(patient) {
+        const logs = (patient && patient.dailyLogs && typeof patient.dailyLogs === 'object') ? patient.dailyLogs : {};
+        const today = todayISO();
+        const todayLog = logs[today] || { water: false, meals: false, walk: false };
+        let totalChecks = 0;
+        let possibleChecks = 0;
+        let waterDays = 0, mealDays = 0, walkDays = 0;
+        for (let i = 0; i < 7; i++) {
+          const d = addDaysToISO(today, -i);
+          if (logs[d]) {
+            possibleChecks += 3;
+            if (logs[d].water) { totalChecks++; waterDays++; }
+            if (logs[d].meals) { totalChecks++; mealDays++; }
+            if (logs[d].walk) { totalChecks++; walkDays++; }
+          }
+        }
+        const percent7d = possibleChecks > 0 ? Math.round((totalChecks / possibleChecks) * 100) : 0;
+        const todayDone = (todayLog.water ? 1 : 0) + (todayLog.meals ? 1 : 0) + (todayLog.walk ? 1 : 0);
+        return { today, todayLog, todayDone, percent7d, waterDays, mealDays, walkDays, loggedDays: possibleChecks / 3 };
+      }
+
+      function buildDailyTimeline(patient) {
+        const visiblePlans = (patient.dietPlans || [])
+          .filter(pl => pl.visibleToPatient !== false)
+          .slice()
+          .sort((a, b) => (Number(a.week) || 0) - (Number(b.week) || 0));
+        const activePlan = visiblePlans.length > 0 ? visiblePlans[visiblePlans.length - 1] : null;
+        const storeMeds = patient.prescribedMeds || [];
+
+        const slots = [
+          { key: 'pre_breakfast', icon: 'sunrise', title: 'صباحاً قبل الإفطار', color: 'amber', items: [] },
+          { key: 'breakfast', icon: 'coffee', title: 'وجبة الإفطار', color: 'amber', items: [] },
+          { key: 'pre_lunch', icon: 'clock', title: 'قبل الغداء', color: 'emerald', items: [] },
+          { key: 'lunch', icon: 'utensils', title: 'وجبة الغداء', color: 'emerald', items: [] },
+          { key: 'snacks', icon: 'apple', title: 'السناكس (بين الوجبات)', color: 'purple', items: [] },
+          { key: 'dinner', icon: 'moon', title: 'وجبة العشاء', color: 'sky', items: [] },
+          { key: 'bedtime', icon: 'bed', title: 'قبل النوم', color: 'slate', items: [] }
+        ];
+        const byKey = Object.fromEntries(slots.map(s => [s.key, s]));
+
+        if (activePlan) {
+          if (activePlan.breakfast) byKey.breakfast.items.push({ type: 'meal', text: activePlan.breakfast });
+          if (activePlan.lunch) byKey.lunch.items.push({ type: 'meal', text: activePlan.lunch });
+          if (activePlan.snacks) byKey.snacks.items.push({ type: 'meal', text: activePlan.snacks });
+          if (activePlan.dinner) byKey.dinner.items.push({ type: 'meal', text: activePlan.dinner });
+        }
+
+        const allMeds = [
+          ...storeMeds.map(m => ({ name: m.name, timing: m.timing || '' })),
+          ...((activePlan && activePlan.meds) || []).map(m => ({ name: m.name, timing: m.dose || '' }))
+        ];
+
+        allMeds.forEach(m => {
+          const t = String(m.timing || '');
+          const label = `💊 ${m.name} — ${t}`;
+          if (t.includes('الريق') || t.includes('قبل الإفطار') || t.includes('صباحاً')) byKey.pre_breakfast.items.push({ type: 'med', text: label });
+          else if (t.includes('بعد الإفطار')) byKey.breakfast.items.push({ type: 'med', text: label });
+          else if (t.includes('قبل الغداء') || t.includes('قبل الوجبة')) byKey.pre_lunch.items.push({ type: 'med', text: label });
+          else if (t.includes('بعد الغداء')) byKey.lunch.items.push({ type: 'med', text: label });
+          else if (t.includes('الجوع') || t.includes('بين الوجبات') || t.includes('التمرين')) byKey.snacks.items.push({ type: 'med', text: label });
+          else if (t.includes('العشاء')) byKey.dinner.items.push({ type: 'med', text: label });
+          else if (t.includes('النوم') || t.includes('مساءً')) byKey.bedtime.items.push({ type: 'med', text: label });
+          else byKey.pre_breakfast.items.push({ type: 'med', text: label });
+        });
+
+        return slots.filter(s => s.items.length > 0);
       }
 
       function calculateIdealWeight(heightCm, gender, currentWeight) {
@@ -2109,6 +2345,10 @@
                   <i data-lucide="message-circle" class="w-4 h-4"></i>
                   <span>واتساب العيادة</span>
                 </a>
+                <button type="button" data-action="install-pwa-app" class="inline-flex items-center gap-1.5 bg-white/15 hover:bg-white/25 border border-white/20 px-3 py-1.5 rounded-xl text-xs font-bold transition" title="تثبيت البرنامج كـ تطبيق على شاشة موبايلك">
+                  <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                  <span class="hidden sm:inline">تثبيت التطبيق</span>
+                </button>
                 ${rightControlsHtml || ''}
               </div>
             </div>
@@ -2486,6 +2726,10 @@
                   <i data-lucide="folder-plus" class="w-4 h-4"></i>
                   <span>إدارة الأقسام (+ قسم جديد)</span>
                 </button>
+                <button type="button" data-action="open-bundle-modal" class="bg-rose-600 hover:bg-rose-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shadow-sm transition">
+                  <i data-lucide="gift" class="w-4 h-4"></i>
+                  <span>+ باقة / كورس مجمّع</span>
+                </button>
                 <button type="button" data-action="sync-catalog-cloud" class="bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 transition">
                   <i data-lucide="cloud-upload" class="w-4 h-4"></i>
                   <span>مزامنة الأصناف مع Firebase</span>
@@ -2519,6 +2763,41 @@
                 <p class="text-2xl font-extrabold text-emerald-700 mt-1">${directSalesCount}</p>
               </div>
             </div>
+
+            <!-- Bundles & Packages Management -->
+            ${state.bundles && state.bundles.length > 0 ? `
+              <div class="card-soft p-4 sm:p-5 space-y-3 border-2 border-rose-200 bg-gradient-to-l from-rose-50/40 to-white">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <h3 class="font-extrabold text-slate-800 text-sm sm:text-base flex items-center gap-2">
+                    <i data-lucide="gift" class="w-5 h-5 text-rose-600"></i>
+                    <span>الباقات والكورسات المجمّعة بالستور (${state.bundles.length})</span>
+                  </h3>
+                  <button type="button" data-action="open-bundle-modal" class="text-xs font-extrabold text-rose-700 hover:underline">+ إضافة باقة جديدة</button>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  ${state.bundles.map(b => {
+                    const save = roundMoney(Math.max(0, (Number(b.originalPrice) || 0) - (Number(b.bundlePrice) || 0)));
+                    const pct = (Number(b.originalPrice) || 0) > 0 ? Math.round((save / Number(b.originalPrice)) * 100) : 0;
+                    return `
+                      <div class="bg-white rounded-2xl border border-rose-200 p-3.5 flex items-start justify-between gap-3">
+                        <div class="space-y-1 min-w-0">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <h4 class="font-extrabold text-slate-900 text-sm">${escapeHtml(b.title)}</h4>
+                            ${pct > 0 ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-600 text-white">خصم ${pct}%</span>` : ''}
+                          </div>
+                          <p class="text-xs text-slate-600">${escapeHtml(b.itemsText || '')}</p>
+                          <p class="text-xs font-extrabold"><span class="line-through text-slate-400 ml-1">${b.originalPrice} ج</span><span class="text-rose-600">${b.bundlePrice} ج.م</span> ${save > 0 ? `<span class="text-emerald-700">(توفير ${save} ج)</span>` : ''}</p>
+                        </div>
+                        <div class="flex items-center gap-1 shrink-0">
+                          <button type="button" data-action="edit-bundle" data-id="${b.id}" class="p-1.5 rounded-lg bg-slate-100 hover:bg-sky-100 text-slate-700"><i data-lucide="edit-2" class="w-3.5 h-3.5"></i></button>
+                          <button type="button" data-action="delete-bundle" data-id="${b.id}" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+            ` : ''}
 
             <!-- Search & Category Filter Bar -->
             <div class="card-soft p-4 space-y-3">
@@ -2996,6 +3275,10 @@
                   <i data-lucide="copy" class="w-4 h-4"></i>
                   <span>نسخ الرابط</span>
                 </button>
+                <button type="button" data-action="open-milestone-card" data-id="${p.id}" class="inline-flex items-center gap-1.5 bg-amber-500 hover:bg-amber-600 text-white px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition">
+                  <i data-lucide="award" class="w-4 h-4"></i>
+                  <span>كارت الإنجاز</span>
+                </button>
                 <button type="button" data-action="print-prescription" data-id="${p.id}" class="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition">
                   <i data-lucide="printer" class="w-4 h-4"></i>
                   <span>طباعة الروشتة</span>
@@ -3081,6 +3364,35 @@
                   </div>
                   <div class="w-full h-3 rounded-full bg-slate-100 overflow-hidden"><div class="h-full rounded-full ${isSlimming ? 'bg-sky-600' : 'bg-amber-500'}" style="width: ${progress.percent}%"></div></div>
                 </div>
+
+                ${(() => {
+                  const needs = calculateClinicalNutritionNeeds(p);
+                  const refCode = getPatientReferralCode(p);
+                  return needs ? `
+                    <div class="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 space-y-2.5">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-xs font-extrabold text-slate-800 flex items-center gap-1.5"><i data-lucide="flame" class="w-4 h-4 text-amber-500"></i> حاسبة السعرات والاحتياج اليومي (Mifflin-St Jeor)</span>
+                        <select data-action-change="set-patient-activity" data-id="${p.id}" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700">
+                          <option value="sedentary" ${(p.activityLevel || 'light') === 'sedentary' ? 'selected' : ''}>نشاط خامل (مكتبي)</option>
+                          <option value="light" ${(p.activityLevel || 'light') === 'light' ? 'selected' : ''}>نشاط خفيف (مشي بسيط)</option>
+                          <option value="moderate" ${(p.activityLevel || 'light') === 'moderate' ? 'selected' : ''}>نشاط متوسط (رياضة 3-4 أيام)</option>
+                          <option value="active" ${(p.activityLevel || 'light') === 'active' ? 'selected' : ''}>نشاط عالي (رياضة يومية)</option>
+                        </select>
+                      </div>
+                      <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-xs">
+                        <div class="bg-white rounded-xl p-2 border border-slate-200"><p class="text-[10px] text-slate-500">الحرق الأساسي BMR</p><p class="font-extrabold text-slate-800">${needs.bmr}</p></div>
+                        <div class="bg-white rounded-xl p-2 border border-slate-200"><p class="text-[10px] text-slate-500">سعرات الثبات TDEE</p><p class="font-extrabold text-slate-800">${needs.tdee}</p></div>
+                        <div class="bg-emerald-50 rounded-xl p-2 border border-emerald-200"><p class="text-[10px] text-emerald-800 font-bold">السعرات للهدف</p><p class="font-extrabold text-emerald-700">${needs.targetCalories} سعرة</p></div>
+                        <div class="bg-sky-50 rounded-xl p-2 border border-sky-200"><p class="text-[10px] text-sky-800 font-bold">احتياج البروتين</p><p class="font-extrabold text-sky-700">${needs.proteinGrams} جم</p></div>
+                        <div class="bg-cyan-50 rounded-xl p-2 border border-cyan-200"><p class="text-[10px] text-cyan-800 font-bold">احتياج الماء</p><p class="font-extrabold text-cyan-700">${needs.waterLiters} لتر</p></div>
+                      </div>
+                      <div class="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200 text-xs">
+                        <span class="font-bold text-slate-600">🎁 كود ترشيح الحالة (خصم 10%): <strong class="font-mono text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-200" dir="ltr">${refCode}</strong> • ترشيحات ناجحة: <strong>${p.referralCount || 0}</strong></span>
+                        <button type="button" data-action="increment-referral" data-id="${p.id}" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold">+1 ترشيح ناجح</button>
+                      </div>
+                    </div>
+                  ` : '';
+                })()}
               </div>
 
               ${(() => {
@@ -3148,8 +3460,24 @@
       function renderOverviewAndFollowUpsTab(p) {
         const followUps = p.followUps || [];
         const isSlimming = p.type === 'تخسيس';
+        const adherence = getDailyAdherenceStats(p);
+        const inbodyLogs = p.inbodyLogs || [];
+        const labTests = p.labTests || [];
         return `
           <div class="space-y-5">
+            <!-- 7-Day Daily Adherence Summary -->
+            <div class="card-soft p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 bg-gradient-to-l from-emerald-50/60 to-white border border-emerald-200">
+              <div>
+                <h3 class="font-extrabold text-slate-800 text-sm sm:text-base flex items-center gap-2"><i data-lucide="check-circle-2" class="w-5 h-5 text-emerald-600"></i> مقياس الالتزام اليومي للمريضة (آخر 7 أيام)</h3>
+                <p class="text-xs text-slate-500 mt-0.5">💧 مياه (${adherence.waterDays} أيام) • 🥗 وجبات (${adherence.mealDays} أيام) • 🚶‍♀️ مشي (${adherence.walkDays} أيام)</p>
+              </div>
+              <div class="flex items-center gap-3">
+                <div class="text-center px-4 py-1.5 rounded-xl bg-white border border-emerald-200">
+                  <p class="text-[10px] text-slate-500 font-bold">نسبة الالتزام</p>
+                  <p class="text-lg font-extrabold ${adherence.percent7d >= 70 ? 'text-emerald-700' : (adherence.percent7d >= 40 ? 'text-amber-600' : 'text-slate-600')}">${adherence.percent7d}%</p>
+                </div>
+              </div>
+            </div>
             <div class="card-soft p-5">
               <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <div>
@@ -3170,11 +3498,11 @@
                 <table class="w-full text-right text-xs sm:text-sm">
                   <thead class="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
                     <tr>
-                      <th class="px-4 py-3">الأسبوع</th><th class="px-4 py-3">التاريخ</th><th class="px-4 py-3">الوزن</th><th class="px-4 py-3">عن السابق</th><th class="px-4 py-3">عن البداية</th><th class="px-4 py-3">الوسط</th><th class="px-4 py-3">البطن</th><th class="px-4 py-3">الأرداف</th><th class="px-4 py-3">الذراع</th><th class="px-4 py-3">الفخذ</th><th class="px-4 py-3">ملاحظات</th>
+                      <th class="px-4 py-3">الأسبوع</th><th class="px-4 py-3">التاريخ</th><th class="px-4 py-3">الوزن</th><th class="px-4 py-3">عن السابق</th><th class="px-4 py-3">عن البداية</th><th class="px-4 py-3">الوسط</th><th class="px-4 py-3">البطن</th><th class="px-4 py-3">الأرداف</th><th class="px-4 py-3">الذراع</th><th class="px-4 py-3">الفخذ</th><th class="px-4 py-3">ملاحظات</th><th class="px-4 py-3 text-center">إجراءات</th>
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-slate-100">
-                    ${followUps.length === 0 ? `<tr><td colspan="11" class="px-4 py-8 text-center text-slate-400">لا توجد قياسات بعد.</td></tr>` : followUps.slice().reverse().map((fu, idx) => {
+                    ${followUps.length === 0 ? `<tr><td colspan="12" class="px-4 py-8 text-center text-slate-400">لا توجد قياسات بعد.</td></tr>` : followUps.slice().reverse().map((fu, idx) => {
                       const originalIndex = followUps.length - 1 - idx;
                       const prevW = originalIndex > 0 ? followUps[originalIndex - 1].weight : p.initialWeight;
                       const diffPrev = Math.round((fu.weight - prevW) * 10) / 10;
@@ -3190,11 +3518,85 @@
                           <td class="px-4 py-3 font-bold ${diffInit === 0 ? 'text-slate-500' : (initGood ? 'text-emerald-600' : 'text-rose-600')}">${diffInit > 0 ? '+' + diffInit : diffInit} كجم</td>
                           <td class="px-4 py-3">${fu.waist || '—'}</td><td class="px-4 py-3">${fu.abdomen || '—'}</td><td class="px-4 py-3">${fu.hips || '—'}</td><td class="px-4 py-3">${fu.arm || '—'}</td><td class="px-4 py-3">${fu.thigh || '—'}</td>
                           <td class="px-4 py-3 text-xs text-slate-600">${escapeHtml(fu.notes || '')}</td>
+                          <td class="px-4 py-3">
+                            <div class="flex items-center justify-center gap-1">
+                              <button type="button" data-action="edit-followup" data-id="${p.id}" data-fu-id="${escapeHtml(fu.id)}" class="p-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700" title="تعديل القياس"><i data-lucide="edit-3" class="w-3.5 h-3.5"></i></button>
+                              <button type="button" data-action="delete-followup" data-id="${p.id}" data-fu-id="${escapeHtml(fu.id)}" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600" title="حذف القياس"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+                            </div>
+                          </td>
                         </tr>
                       `;
                     }).join('')}
                   </tbody>
                 </table>
+              </div>
+            </div>
+
+            <!-- InBody & Progress Photos + Medical Lab Tests Grid -->
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <!-- InBody & Progress Photos -->
+              <div class="card-soft p-5 space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 class="font-extrabold text-slate-800 text-base flex items-center gap-2"><i data-lucide="scan-line" class="w-5 h-5 text-sky-600"></i> قياسات InBody وصور المقارنة (${inbodyLogs.length})</h3>
+                    <p class="text-xs text-slate-500">نسبة الدهون، الكتلة العضلية، المياه، والصور الخاصة بالحالة.</p>
+                  </div>
+                  <button type="button" data-action="open-inbody-modal" data-id="${p.id}" class="bg-sky-600 hover:bg-sky-700 text-white px-3 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1"><i data-lucide="plus" class="w-3.5 h-3.5"></i> إضافة قياس</button>
+                </div>
+                ${inbodyLogs.length === 0 ? `<p class="text-xs text-slate-400 text-center py-4 bg-slate-50 rounded-xl">لا توجد قياسات InBody أو صور مسجلة بعد.</p>` : `
+                  <div class="space-y-3">
+                    ${inbodyLogs.slice().reverse().map(ib => `
+                      <div class="rounded-2xl border border-slate-200 p-3 flex items-start gap-3 bg-slate-50/50">
+                        ${ib.photoDataUrl ? `<img src="${ib.photoDataUrl}" alt="InBody" class="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0" />` : ''}
+                        <div class="flex-1 min-w-0 space-y-1">
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="text-xs font-extrabold text-slate-800">📅 ${escapeHtml(ib.date)}</span>
+                            <button type="button" data-action="delete-inbody" data-id="${p.id}" data-ib-id="${escapeHtml(ib.id)}" class="p-1 rounded-lg bg-rose-50 text-rose-600"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+                          </div>
+                          <div class="flex flex-wrap gap-1.5 text-[11px] font-bold">
+                            ${ib.fatPercent ? `<span class="px-2 py-0.5 rounded-lg bg-amber-100 text-amber-900">دهون: ${ib.fatPercent}%</span>` : ''}
+                            ${ib.muscleKg ? `<span class="px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-900">عضلات: ${ib.muscleKg} كجم</span>` : ''}
+                            ${ib.waterPercent ? `<span class="px-2 py-0.5 rounded-lg bg-sky-100 text-sky-900">مياه: ${ib.waterPercent}%</span>` : ''}
+                            ${ib.visceralFat ? `<span class="px-2 py-0.5 rounded-lg bg-rose-100 text-rose-900">حشوية: ${ib.visceralFat}</span>` : ''}
+                          </div>
+                          ${ib.note ? `<p class="text-[11px] text-slate-600">${escapeHtml(ib.note)}</p>` : ''}
+                        </div>
+                      </div>
+                    `).join('')}
+                  </div>
+                `}
+              </div>
+
+              <!-- Medical Lab Tests Log -->
+              <div class="card-soft p-5 space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 class="font-extrabold text-slate-800 text-base flex items-center gap-2"><i data-lucide="flask-conical" class="w-5 h-5 text-purple-600"></i> سجل التحاليل الطبية (${labTests.length})</h3>
+                    <p class="text-xs text-slate-500">غدة درقية، مقاومة إنسولين، فيتامين د، صورة دم، وسكر تراكمي.</p>
+                  </div>
+                  <button type="button" data-action="open-lab-modal" data-id="${p.id}" class="bg-purple-600 hover:bg-purple-700 text-white px-3 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1"><i data-lucide="plus" class="w-3.5 h-3.5"></i> إضافة تحليل</button>
+                </div>
+                ${labTests.length === 0 ? `<p class="text-xs text-slate-400 text-center py-4 bg-slate-50 rounded-xl">لا توجد تحاليل طبية مسجلة بعد.</p>` : `
+                  <div class="space-y-2.5">
+                    ${labTests.slice().reverse().map(lab => {
+                      const daysOld = diffDaysISO(lab.date, todayISO());
+                      const needsRetest = daysOld >= 90;
+                      return `
+                        <div class="rounded-xl border ${needsRetest ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200 bg-white'} p-3 flex items-center justify-between gap-2">
+                          <div class="min-w-0">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-extrabold text-slate-800 text-xs sm:text-sm">${escapeHtml(lab.testName)}</span>
+                              <span class="px-2 py-0.5 rounded-lg bg-purple-100 text-purple-900 font-extrabold text-xs" dir="ltr">${escapeHtml(lab.value)} ${escapeHtml(lab.unit || '')}</span>
+                              ${needsRetest ? `<span class="px-2 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold">مرّ ${Math.floor(daysOld / 30)} شهور • يفضّل إعادة</span>` : ''}
+                            </div>
+                            <p class="text-[11px] text-slate-500 mt-0.5">📅 ${escapeHtml(lab.date)} ${lab.note ? '• ' + escapeHtml(lab.note) : ''}</p>
+                          </div>
+                          <button type="button" data-action="delete-lab-test" data-id="${p.id}" data-lab-id="${escapeHtml(lab.id)}" class="p-1.5 rounded-lg bg-rose-50 text-rose-600 shrink-0"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                `}
               </div>
             </div>
           </div>
@@ -3287,6 +3689,7 @@
                       <span>إرسال واتساب</span>
                     </a>
                     <button type="button" data-action="edit-diet-plan" data-id="${p.id}" data-plan-id="${plan.id}" class="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-xs font-bold text-sky-700">تعديل</button>
+                    <button type="button" data-action="delete-diet-plan" data-id="${p.id}" data-plan-id="${plan.id}" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600" title="حذف هذا الأسبوع"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
                   </div>
                 </div>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
@@ -3547,7 +3950,47 @@
               <div class="flex items-center justify-between text-xs font-bold mb-1.5"><span>نسبة إنجازكِ نحو الهدف</span><span class="text-emerald-700">${progress.percent}%</span></div>
               <div class="w-full h-3 rounded-full bg-slate-100 overflow-hidden"><div class="h-full rounded-full ${isSlimming ? 'bg-sky-600' : 'bg-amber-500'}" style="width: ${progress.percent}%"></div></div>
             </div>
+
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+              <button type="button" data-action="open-milestone-card" data-id="${patient.id}" class="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs transition">
+                <i data-lucide="award" class="w-4 h-4"></i>
+                <span>🏆 كارت إنجازكِ للمشاركة</span>
+              </button>
+              <button type="button" data-action="open-food-exchanges" class="px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs transition">
+                <i data-lucide="repeat" class="w-4 h-4"></i>
+                <span>🔄 البدائل الغذائية الذكية</span>
+              </button>
+            </div>
           </section>
+
+          <!-- Daily Adherence Check-in (Idea #1) -->
+          ${(() => {
+            const adh = getDailyAdherenceStats(patient);
+            return `
+              <section class="card-soft p-5 space-y-3 border border-emerald-200 bg-gradient-to-l from-emerald-50/40 to-white">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 class="font-extrabold text-slate-800 text-sm sm:text-base flex items-center gap-2"><i data-lucide="sparkles" class="w-4 h-4 text-emerald-600"></i> التزامكِ اليومي (${adh.today})</h3>
+                    <p class="text-xs text-slate-500">اضغطي على كل هدف حققتيه النهارده لتسجيل التزامكِ عند الدكتورة (${adh.todayDone}/3 اليوم • التزام الأسبوع ${adh.percent7d}%)</p>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <button type="button" data-action="toggle-daily-habit" data-habit="water" class="p-3 rounded-2xl border-2 text-right flex items-center justify-between gap-2 transition ${adh.todayLog.water ? 'bg-cyan-600 text-white border-cyan-600 shadow-sm' : 'bg-white text-slate-700 border-slate-200 hover:border-cyan-400'}">
+                    <span class="text-xs sm:text-sm font-extrabold">💧 شربت 3 لتر ماء</span>
+                    <i data-lucide="${adh.todayLog.water ? 'check-circle-2' : 'circle'}" class="w-5 h-5 shrink-0"></i>
+                  </button>
+                  <button type="button" data-action="toggle-daily-habit" data-habit="meals" class="p-3 rounded-2xl border-2 text-right flex items-center justify-between gap-2 transition ${adh.todayLog.meals ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm' : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-400'}">
+                    <span class="text-xs sm:text-sm font-extrabold">🥗 التزمت بالوجبات</span>
+                    <i data-lucide="${adh.todayLog.meals ? 'check-circle-2' : 'circle'}" class="w-5 h-5 shrink-0"></i>
+                  </button>
+                  <button type="button" data-action="toggle-daily-habit" data-habit="walk" class="p-3 rounded-2xl border-2 text-right flex items-center justify-between gap-2 transition ${adh.todayLog.walk ? 'bg-amber-500 text-white border-amber-500 shadow-sm' : 'bg-white text-slate-700 border-slate-200 hover:border-amber-400'}">
+                    <span class="text-xs sm:text-sm font-extrabold">🚶‍♀️ مشيت 30 دقيقة</span>
+                    <i data-lucide="${adh.todayLog.walk ? 'check-circle-2' : 'circle'}" class="w-5 h-5 shrink-0"></i>
+                  </button>
+                </div>
+              </section>
+            `;
+          })()}
 
           ${prescribedStoreMedsHtml}
 
@@ -3651,10 +4094,55 @@
             `;
           })()}
 
+          <!-- Unified Daily Timeline (Meals + Meds in Chronological Order — Idea #10) -->
+          ${(() => {
+            const timeline = buildDailyTimeline(patient);
+            if (timeline.length === 0) return '';
+            return `
+              <section class="card-soft p-5 sm:p-6 space-y-4">
+                <div>
+                  <h3 class="font-extrabold text-slate-800 text-base sm:text-lg flex items-center gap-2"><i data-lucide="clock" class="w-5 h-5 text-emerald-600"></i> جدولكِ اليومي المرتب (الوجبات + الأدوية)</h3>
+                  <p class="text-xs text-slate-500">ترتيب يومكِ بالكامل من الصبح لحد النوم عشان تلتزمي بمواعيد أكلكِ وأدويتكِ بسهولة.</p>
+                </div>
+                <div class="space-y-2.5 border-r-2 border-emerald-200 pr-4">
+                  ${timeline.map(slot => `
+                    <div class="relative bg-slate-50/80 border border-slate-200 rounded-2xl p-3.5 space-y-1.5">
+                      <span class="w-3 h-3 rounded-full bg-emerald-600 absolute -right-[23px] top-4 ring-4 ring-white"></span>
+                      <h4 class="text-xs font-extrabold text-emerald-800">${slot.title}</h4>
+                      ${slot.items.map(it => `<p class="text-xs sm:text-sm ${it.type === 'med' ? 'font-extrabold text-sky-800 bg-sky-50 border border-sky-200 rounded-xl px-2.5 py-1.5' : 'text-slate-700 whitespace-pre-line'}">${escapeHtml(it.text)}</p>`).join('')}
+                    </div>
+                  `).join('')}
+                </div>
+              </section>
+            `;
+          })()}
+
           <section class="card-soft p-5 sm:p-6">
             <h3 class="font-extrabold text-slate-800 text-base mb-3">منحنى تطور وزنك</h3>
             <div class="relative h-64 w-full"><canvas id="weightProgressChart"></canvas></div>
           </section>
+
+          <!-- Referral & Rewards Card (Idea #5) -->
+          ${(() => {
+            const refCode = getPatientReferralCode(patient);
+            const shareText = `أنا بتابع في عيادة ${CLINIC.doctorName} (${CLINIC.specialty}) والنتائج ممتازة 🌿\nاستخدمي كود الترشيح الخاص بي (${refCode}) عند الحجز وهتاخدي خصم 10% على اشتراكك أو طلبك من الستور!\nللتواصل واتساب: https://wa.me/${CLINIC.whatsappIntl}`;
+            return `
+              <section class="rounded-2xl bg-gradient-to-l from-purple-700 via-emerald-700 to-teal-700 text-white p-5 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                <div class="space-y-1">
+                  <span class="text-xs font-bold text-emerald-200">🎁 برنامج الترشيح والمكافآت</span>
+                  <h3 class="text-base sm:text-lg font-extrabold">شاركي كودكِ مع صاحبتكِ واكسبي خصم 10%</h3>
+                  <p class="text-xs text-emerald-100">كودكِ الشخصي: <strong class="font-mono bg-white/20 px-2.5 py-0.5 rounded-lg text-white" dir="ltr">${refCode}</strong></p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 shrink-0">
+                  <button type="button" data-action="copy-text-value" data-text="${refCode}" class="px-3.5 py-2 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-extrabold">نسخ الكود</button>
+                  <a href="https://wa.me/?text=${encodeURIComponent(shareText)}" target="_blank" rel="noopener noreferrer" class="px-4 py-2 rounded-xl bg-white text-emerald-800 hover:bg-emerald-50 text-xs font-extrabold inline-flex items-center gap-1.5">
+                    <i data-lucide="share-2" class="w-3.5 h-3.5"></i>
+                    <span>مشاركة واتساب</span>
+                  </a>
+                </div>
+              </section>
+            `;
+          })()}
         `;
       }
 
@@ -3722,6 +4210,48 @@
                 <p class="text-[11px] text-emerald-100">${cartCount} عناصر مضافة</p>
               </div>
             </div>
+
+            <!-- Store Bundles & Courses Showcase (Idea #4) -->
+            ${state.bundles && state.bundles.length > 0 ? `
+              <section class="space-y-3">
+                <div class="flex items-center justify-between">
+                  <h3 class="font-extrabold text-slate-900 text-base sm:text-lg flex items-center gap-2">
+                    <i data-lucide="gift" class="w-5 h-5 text-rose-600"></i>
+                    <span>🎁 باقات وكورسات مجمّعة (وفّر أكتر)</span>
+                  </h3>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  ${state.bundles.map(b => {
+                    const save = roundMoney(Math.max(0, (Number(b.originalPrice) || 0) - (Number(b.bundlePrice) || 0)));
+                    const pct = (Number(b.originalPrice) || 0) > 0 ? Math.round((save / Number(b.originalPrice)) * 100) : 0;
+                    const waBundleMsg = `مرحباً ${CLINIC.doctorName}، أرغب في طلب الباقة: *${b.title}* بسعر العرض (${b.bundlePrice} ج.م)${patient ? ' — الاسم: ' + patient.name : ''}`;
+                    return `
+                      <div class="rounded-3xl bg-gradient-to-l from-rose-50 via-amber-50/50 to-white border-2 border-rose-300 p-5 shadow-xs flex flex-col justify-between gap-3">
+                        <div class="space-y-1.5">
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <span class="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-600 text-white">${escapeHtml(b.badge || (pct > 0 ? 'وفر ' + pct + '%' : 'عرض خاص'))}</span>
+                            ${save > 0 ? `<span class="text-xs font-extrabold text-emerald-700">🎉 توفير ${save} ج.م</span>` : ''}
+                          </div>
+                          <h4 class="text-base font-extrabold text-slate-900">${escapeHtml(b.title)}</h4>
+                          ${b.subtitle ? `<p class="text-xs text-slate-600">${escapeHtml(b.subtitle)}</p>` : ''}
+                          <div class="rounded-xl bg-white/90 border border-rose-200/70 p-2.5 text-xs font-bold text-slate-700">📦 محتويات الباقة: ${escapeHtml(b.itemsText || '')}</div>
+                        </div>
+                        <div class="flex items-center justify-between gap-2 pt-2 border-t border-rose-200/60">
+                          <div class="flex items-baseline gap-1.5">
+                            <span class="text-xl font-extrabold text-rose-600">${b.bundlePrice} <span class="text-xs font-bold text-slate-500">ج.م</span></span>
+                            ${(Number(b.originalPrice) || 0) > (Number(b.bundlePrice) || 0) ? `<span class="text-xs font-bold text-slate-400 line-through">${b.originalPrice} ج</span>` : ''}
+                          </div>
+                          <a href="https://wa.me/${CLINIC.whatsappIntl}?text=${encodeURIComponent(waBundleMsg)}" target="_blank" rel="noopener noreferrer" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs transition">
+                            <i data-lucide="message-circle" class="w-4 h-4"></i>
+                            <span>اطلب الباقة الآن</span>
+                          </a>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              </section>
+            ` : ''}
 
             <!-- Search & Category Pills -->
             <div class="space-y-3">
@@ -4604,28 +5134,215 @@
         `);
       }
 
-      function openAddFollowUpModal(patient) {
-        const nextWeek = (patient.followUps && patient.followUps.length > 0) ? patient.followUps[patient.followUps.length - 1].week + 1 : 1;
+      function openAddFollowUpModal(patient, existingFu) {
+        const isEdit = Boolean(existingFu);
+        const nextWeek = isEdit ? existingFu.week : ((patient.followUps && patient.followUps.length > 0) ? patient.followUps[patient.followUps.length - 1].week + 1 : 1);
+        const fu = existingFu || { week: nextWeek, date: todayISO(), weight: '', waist: '', abdomen: '', hips: '', arm: '', thigh: '', notes: '' };
         openModal(`
           <div class="px-6 py-4 bg-emerald-700 text-white flex items-center justify-between">
-            <h3 class="font-extrabold text-base">تسجيل قياس أسبوعي — ${escapeHtml(patient.name)}</h3>
+            <h3 class="font-extrabold text-base">${isEdit ? 'تعديل قياس أسبوعي' : 'تسجيل قياس أسبوعي'} — ${escapeHtml(patient.name)}</h3>
             <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
           </div>
-          <form id="adminFollowUpForm" data-patient-id="${patient.id}" class="p-6 space-y-4">
+          <form id="adminFollowUpForm" data-patient-id="${patient.id}" data-fu-id="${isEdit ? escapeHtml(fu.id) : ''}" class="p-6 space-y-4">
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              <div><label class="block text-xs font-bold mb-1">الأسبوع</label><input name="week" type="number" min="1" required value="${nextWeek}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold" /></div>
-              <div><label class="block text-xs font-bold mb-1">التاريخ</label><input name="date" type="date" required value="${todayISO()}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
-              <div><label class="block text-xs font-bold mb-1">الوزن (كجم) *</label><input name="weight" type="number" step="0.1" required class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold" /></div>
-              <div><label class="block text-xs font-bold mb-1">الوسط</label><input name="waist" type="number" step="0.5" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
-              <div><label class="block text-xs font-bold mb-1">البطن</label><input name="abdomen" type="number" step="0.5" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
-              <div><label class="block text-xs font-bold mb-1">الأرداف</label><input name="hips" type="number" step="0.5" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
-              <div><label class="block text-xs font-bold mb-1">الذراع</label><input name="arm" type="number" step="0.5" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
-              <div><label class="block text-xs font-bold mb-1">الفخذ</label><input name="thigh" type="number" step="0.5" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الأسبوع</label><input name="week" type="number" min="1" required value="${fu.week}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold" /></div>
+              <div><label class="block text-xs font-bold mb-1">التاريخ</label><input name="date" type="date" required value="${escapeHtml(fu.date || todayISO())}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الوزن (كجم) *</label><input name="weight" type="number" step="0.1" required value="${fu.weight !== undefined ? fu.weight : ''}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold" /></div>
+              <div><label class="block text-xs font-bold mb-1">الوسط</label><input name="waist" type="number" step="0.5" value="${fu.waist || ''}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">البطن</label><input name="abdomen" type="number" step="0.5" value="${fu.abdomen || ''}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الأرداف</label><input name="hips" type="number" step="0.5" value="${fu.hips || ''}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الذراع</label><input name="arm" type="number" step="0.5" value="${fu.arm || ''}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الفخذ</label><input name="thigh" type="number" step="0.5" value="${fu.thigh || ''}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
             </div>
-            <div><label class="block text-xs font-bold mb-1">ملاحظات</label><textarea name="notes" rows="2" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"></textarea></div>
-            <div class="flex justify-end gap-2"><button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl bg-slate-100 text-sm font-bold">إلغاء</button><button type="submit" class="btn-primary px-6 py-2 rounded-xl text-sm font-extrabold">حفظ</button></div>
+            <div><label class="block text-xs font-bold mb-1">ملاحظات</label><textarea name="notes" rows="2" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm">${escapeHtml(fu.notes || '')}</textarea></div>
+            <div class="flex justify-end gap-2"><button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl bg-slate-100 text-sm font-bold">إلغاء</button><button type="submit" class="btn-primary px-6 py-2 rounded-xl text-sm font-extrabold">${isEdit ? 'حفظ التعديل' : 'حفظ'}</button></div>
           </form>
         `);
+      }
+
+      function openInBodyModal(patient) {
+        state.tempInBodyPhoto = null;
+        openModal(`
+          <div class="px-6 py-4 bg-sky-700 text-white flex items-center justify-between">
+            <h3 class="font-extrabold text-base">إضافة قياس InBody أو صورة مقارنة — ${escapeHtml(patient.name)}</h3>
+            <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+          <form id="inBodyRecordForm" data-patient-id="${patient.id}" class="p-6 space-y-4">
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div><label class="block text-xs font-bold mb-1">التاريخ *</label><input name="date" type="date" required value="${todayISO()}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">نسبة الدهون (%)</label><input name="fatPercent" type="number" step="0.1" placeholder="مثال: 32.5" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold" /></div>
+              <div><label class="block text-xs font-bold mb-1">الكتلة العضلية (كجم)</label><input name="muscleKg" type="number" step="0.1" placeholder="مثال: 24.8" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold" /></div>
+              <div><label class="block text-xs font-bold mb-1">نسبة المياه (%)</label><input name="waterPercent" type="number" step="0.1" placeholder="مثال: 48.0" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الدهون الحشوية</label><input name="visceralFat" type="number" step="1" placeholder="مثال: 7" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+            </div>
+            <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2">
+              <label class="block text-xs font-extrabold text-slate-700">رفع صورة ورقة InBody أو صورة مقارنة خاصة (اختياري)</label>
+              <input id="inBodyPhotoUpload" type="file" accept="image/*" class="text-xs w-full" />
+              <img id="inBodyPhotoPreview" src="" alt="" class="hidden w-24 h-24 rounded-xl object-cover border border-slate-300 mt-2" />
+            </div>
+            <div><label class="block text-xs font-bold mb-1">ملاحظة</label><input name="note" type="text" placeholder="مثال: تحسن ممتاز في الكتلة العضلية" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div class="flex justify-end gap-2"><button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl bg-slate-100 text-sm font-bold">إلغاء</button><button type="submit" class="bg-sky-600 hover:bg-sky-700 text-white px-6 py-2 rounded-xl text-sm font-extrabold">حفظ القياس</button></div>
+          </form>
+        `);
+      }
+
+      function openLabTestModal(patient) {
+        openModal(`
+          <div class="px-6 py-4 bg-purple-700 text-white flex items-center justify-between">
+            <h3 class="font-extrabold text-base">إضافة تحليل طبي — ${escapeHtml(patient.name)}</h3>
+            <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+          <form id="labTestRecordForm" data-patient-id="${patient.id}" class="p-6 space-y-4">
+            <div class="space-y-1.5">
+              <label class="block text-xs font-bold text-slate-600">اختيار سريع للتحليل:</label>
+              <div class="flex flex-wrap gap-1.5">
+                ${LAB_TEST_PRESETS.map(pr => `<button type="button" data-action="pick-lab-preset" data-name="${escapeHtml(pr.name)}" data-unit="${escapeHtml(pr.unit)}" class="px-2.5 py-1 rounded-lg bg-purple-50 hover:bg-purple-600 hover:text-white text-purple-800 border border-purple-200 text-[11px] font-bold transition">${escapeHtml(pr.name)}</button>`).join('')}
+              </div>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div class="sm:col-span-2"><label class="block text-xs font-bold mb-1">اسم التحليل *</label><input id="labTestNameInput" name="testName" type="text" required placeholder="مثال: غدة درقية (TSH)" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold" /></div>
+              <div><label class="block text-xs font-bold mb-1">التاريخ *</label><input name="date" type="date" required value="${todayISO()}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">النتيجة *</label><input name="value" type="text" required placeholder="مثال: 2.4" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-extrabold" /></div>
+              <div><label class="block text-xs font-bold mb-1">الوحدة</label><input id="labTestUnitInput" name="unit" type="text" placeholder="mIU/L" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">ملاحظة</label><input name="note" type="text" placeholder="طبيعي / يحتاج متابعة" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+            </div>
+            <div class="flex justify-end gap-2"><button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl bg-slate-100 text-sm font-bold">إلغاء</button><button type="submit" class="bg-purple-600 hover:bg-purple-700 text-white px-6 py-2 rounded-xl text-sm font-extrabold">حفظ التحليل</button></div>
+          </form>
+        `);
+      }
+
+      function openBundleModal(existing) {
+        const isEdit = Boolean(existing);
+        const b = existing || { title: '', subtitle: '', itemsText: '', originalPrice: 900, bundlePrice: 750, badge: 'عرض خاص' };
+        openModal(`
+          <div class="px-6 py-4 bg-rose-700 text-white flex items-center justify-between">
+            <h3 class="font-extrabold text-base">${isEdit ? 'تعديل الباقة المجمّعة' : 'إضافة باقة / كورس مجمّع جديد'}</h3>
+            <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+          <form id="bundleRecordForm" data-edit-id="${isEdit ? b.id : ''}" class="p-6 space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div class="sm:col-span-2"><label class="block text-xs font-bold mb-1">اسم الباقة / الكورس *</label><input name="title" type="text" required value="${escapeHtml(b.title)}" placeholder="مثال: كورس التخسيس المكثف (شهر كامل)" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-bold" /></div>
+              <div class="sm:col-span-2"><label class="block text-xs font-bold mb-1">وصف مختصر</label><input name="subtitle" type="text" value="${escapeHtml(b.subtitle || '')}" placeholder="مثال: سد شهية قوي + حرق دهون + قهوة خضراء" class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm" /></div>
+              <div class="sm:col-span-2"><label class="block text-xs font-bold mb-1">محتويات الباقة (الأصناف) *</label><textarea name="itemsText" rows="2" required placeholder="مثال: علبة Active Pro + علبة Konjac + قهوة خضراء" class="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm">${escapeHtml(b.itemsText || '')}</textarea></div>
+              <div><label class="block text-xs font-bold mb-1">السعر الأصلي قبل العرض (ج.م) *</label><input name="originalPrice" type="number" min="0" required value="${b.originalPrice}" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold" /></div>
+              <div><label class="block text-xs font-bold mb-1">سعر الباقة بعد الخصم (ج.م) *</label><input name="bundlePrice" type="number" min="0" required value="${b.bundlePrice}" class="w-full rounded-xl border border-rose-300 px-3 py-2 text-sm font-extrabold text-rose-700" /></div>
+              <div class="sm:col-span-2"><label class="block text-xs font-bold mb-1">شارة العرض</label><input name="badge" type="text" value="${escapeHtml(b.badge || '')}" placeholder="مثال: الأكثر طلباً / عرض الشهر" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" /></div>
+            </div>
+            <div class="flex justify-end gap-2"><button type="button" data-action="close-modal" class="px-4 py-2 rounded-xl bg-slate-100 text-sm font-bold">إلغاء</button><button type="submit" class="bg-rose-600 hover:bg-rose-700 text-white px-6 py-2 rounded-xl text-sm font-extrabold">حفظ الباقة بالستور</button></div>
+          </form>
+        `);
+      }
+
+      function openFoodExchangesModal() {
+        openModal(`
+          <div class="px-6 py-4 bg-teal-700 text-white flex items-center justify-between">
+            <h3 class="font-extrabold text-base">🔄 دليل البدائل الغذائية الذكية (بنفس السعرات)</h3>
+            <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+          <div class="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
+            <p class="text-xs text-slate-600 bg-teal-50 border border-teal-200 rounded-xl p-3">لو أي صنف في نظامكِ الغذائي مش متوفر في البيت، اختاري أي بديل من نفس المجموعة بالأسفل بدون ما تأثري على نزول وزنكِ 🌿</p>
+            ${EGYPTIAN_FOOD_EXCHANGES.map(group => `
+              <div class="space-y-2">
+                <h4 class="text-xs sm:text-sm font-extrabold text-slate-800 border-b border-slate-200 pb-1">${group.category}</h4>
+                <div class="space-y-2">
+                  ${group.items.map(it => `
+                    <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
+                      <p class="font-extrabold text-emerald-800">• ${it.main}</p>
+                      <p class="text-slate-700 leading-relaxed"><strong>البدائل:</strong> ${it.swap}</p>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `);
+      }
+
+      function drawMilestoneCanvas(patient, hideName) {
+        const canvas = document.getElementById('milestoneCanvas');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const W = 800, H = 800;
+        canvas.width = W; canvas.height = H;
+
+        // Luxury Emerald-Teal Gradient Background
+        const grad = ctx.createLinearGradient(0, 0, W, H);
+        grad.addColorStop(0, '#064e3b');
+        grad.addColorStop(0.55, '#047857');
+        grad.addColorStop(1, '#0f766e');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, W, H);
+
+        // Gold Border Frame
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 5;
+        ctx.strokeRect(28, 28, W - 56, H - 56);
+
+        const curW = getCurrentWeight(patient);
+        const diff = Math.round(Math.abs(curW - Number(patient.initialWeight || curW)) * 10) / 10;
+        const prog = calculateProgress(patient);
+        const weeks = (patient.followUps || []).length || 1;
+        const isSlimming = patient.type === 'تخسيس';
+
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#fde68a';
+        ctx.font = 'bold 26px Cairo, sans-serif';
+        ctx.fillText(`${CLINIC.doctorName} • ${CLINIC.specialty}`, W / 2, 105);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '800 44px Cairo, sans-serif';
+        ctx.fillText('🏆 قصة نجاح وإنجاز جديد', W / 2, 185);
+
+        ctx.fillStyle = '#d1fae5';
+        ctx.font = '700 30px Cairo, sans-serif';
+        ctx.fillText(hideName ? 'بطلة من أبطال العيادة ✨' : `البطلة: ${patient.name}`, W / 2, 245);
+
+        // Big Achievement Circle / Pill
+        ctx.fillStyle = 'rgba(255,255,255,0.14)';
+        ctx.beginPath();
+        ctx.roundRect(120, 290, W - 240, 220, 32);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(251,191,36,0.7)';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+
+        ctx.fillStyle = '#fef3c7';
+        ctx.font = '700 28px Cairo, sans-serif';
+        ctx.fillText(isSlimming ? 'إجمالي النزول حتى الآن' : 'إجمالي الزيادة الصحية', W / 2, 355);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '800 84px Cairo, sans-serif';
+        ctx.fillText(`${diff} كجم`, W / 2, 460);
+
+        // Stats row
+        ctx.fillStyle = '#d1fae5';
+        ctx.font = '700 26px Cairo, sans-serif';
+        ctx.fillText(`نسبة الإنجاز نحو الهدف: ${prog.percent}%  •  مدة المتابعة: ${weeks} ${weeks === 1 ? 'أسبوع' : 'أسابيع'}`, W / 2, 585);
+
+        // Footer
+        ctx.fillStyle = '#fde68a';
+        ctx.font = '800 26px Cairo, sans-serif';
+        ctx.fillText(`للحجز والاستفسار واتساب: ${CLINIC.phone}`, W / 2, 710);
+      }
+
+      function openMilestoneCardModal(patient) {
+        openModal(`
+          <div class="px-6 py-4 bg-emerald-800 text-white flex items-center justify-between">
+            <h3 class="font-extrabold text-base">🏆 كارت إنجاز جاهز للمشاركة</h3>
+            <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+          <div class="p-5 space-y-4 text-center">
+            <canvas id="milestoneCanvas" class="w-full max-w-sm mx-auto rounded-2xl shadow-md border border-slate-200"></canvas>
+            <label class="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
+              <input id="milestoneHideNameToggle" type="checkbox" checked data-id="${patient.id}" class="rounded text-emerald-600" />
+              <span>إخفاء الاسم للخصوصية عند النشر</span>
+            </label>
+            <div class="flex justify-center gap-2">
+              <button type="button" data-action="download-milestone-png" data-name="${escapeHtml(patient.name)}" class="btn-primary px-6 py-2.5 rounded-xl text-sm font-extrabold inline-flex items-center gap-2"><i data-lucide="download" class="w-4 h-4"></i> تحميل الصورة (PNG)</button>
+            </div>
+          </div>
+        `);
+        setTimeout(() => drawMilestoneCanvas(patient, true), 50);
       }
 
       function openSettingsModal() {
@@ -5012,7 +5729,126 @@
           render();
         } else if (action === 'open-add-followup-modal') {
           const p = state.patients.find(x => x.id === btn.dataset.id);
-          if (p) openAddFollowUpModal(p);
+          if (p) openAddFollowUpModal(p, null);
+        } else if (action === 'edit-followup') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          const fu = p && (p.followUps || []).find(f => f.id === btn.dataset.fuId);
+          if (p && fu) openAddFollowUpModal(p, fu);
+        } else if (action === 'delete-followup') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) {
+            p.followUps = (p.followUps || []).filter(f => f.id !== btn.dataset.fuId);
+            savePatientToCloud(p);
+            showToast('تم حذف القياس وتحديث المنحنى', 'info');
+            render();
+          }
+        } else if (action === 'delete-diet-plan') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) {
+            p.dietPlans = (p.dietPlans || []).filter(pl => pl.id !== btn.dataset.planId);
+            savePatientToCloud(p);
+            showToast('تم حذف الأسبوع الغذائي بنجاح', 'info');
+            render();
+          }
+        } else if (action === 'open-inbody-modal') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) openInBodyModal(p);
+        } else if (action === 'delete-inbody') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) {
+            p.inbodyLogs = (p.inbodyLogs || []).filter(x => x.id !== btn.dataset.ibId);
+            savePatientToCloud(p);
+            showToast('تم حذف قياس InBody', 'info');
+            render();
+          }
+        } else if (action === 'open-lab-modal') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) openLabTestModal(p);
+        } else if (action === 'pick-lab-preset') {
+          const n = document.getElementById('labTestNameInput');
+          const u = document.getElementById('labTestUnitInput');
+          if (n) n.value = btn.dataset.name || '';
+          if (u) u.value = btn.dataset.unit || '';
+        } else if (action === 'delete-lab-test') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) {
+            p.labTests = (p.labTests || []).filter(x => x.id !== btn.dataset.labId);
+            savePatientToCloud(p);
+            showToast('تم حذف التحليل من السجل', 'info');
+            render();
+          }
+        } else if (action === 'increment-referral') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) {
+            p.referralCount = (Number(p.referralCount) || 0) + 1;
+            savePatientToCloud(p);
+            showToast(`تم تسجيل ترشيح جديد لـ "${p.name}" (الإجمالي: ${p.referralCount}) 🎁`, 'success');
+            render();
+          }
+        } else if (action === 'open-food-exchanges') {
+          openFoodExchangesModal();
+        } else if (action === 'open-milestone-card') {
+          const p = state.patients.find(x => x.id === btn.dataset.id) || getActivePortalPatient();
+          if (p) openMilestoneCardModal(p);
+        } else if (action === 'download-milestone-png') {
+          const canvas = document.getElementById('milestoneCanvas');
+          if (canvas) {
+            const a = document.createElement('a');
+            a.download = `dr_alaa_milestone_${todayISO()}.png`;
+            a.href = canvas.toDataURL('image/png');
+            document.body.appendChild(a); a.click(); a.remove();
+            showToast('تم تحميل كارت الإنجاز بنجاح 🏆', 'success');
+          }
+        } else if (action === 'toggle-daily-habit') {
+          const p = getActivePortalPatient();
+          const habit = btn.dataset.habit;
+          if (p && habit) {
+            const today = todayISO();
+            p.dailyLogs = (p.dailyLogs && typeof p.dailyLogs === 'object') ? p.dailyLogs : {};
+            const cur = p.dailyLogs[today] || { water: false, meals: false, walk: false };
+            cur[habit] = !cur[habit];
+            p.dailyLogs[today] = cur;
+            state.patientPortalRecord = p;
+            const idx = state.patients.findIndex(x => x.token === p.token);
+            if (idx !== -1) state.patients[idx] = p;
+            savePatientToCloud(p);
+            render();
+          }
+        } else if (action === 'copy-text-value') {
+          copyTextToClipboard(btn.dataset.text || '');
+        } else if (action === 'open-bundle-modal') {
+          openBundleModal(null);
+        } else if (action === 'edit-bundle') {
+          const b = state.bundles.find(x => x.id === btn.dataset.id);
+          if (b) openBundleModal(b);
+        } else if (action === 'delete-bundle') {
+          state.bundles = state.bundles.filter(x => x.id !== btn.dataset.id);
+          deleteBundleFromCloud(btn.dataset.id);
+          showToast('تم حذف الباقة من الستور', 'info');
+          render();
+        } else if (action === 'install-pwa-app') {
+          if (state.deferredInstallPrompt) {
+            state.deferredInstallPrompt.prompt();
+            state.deferredInstallPrompt.userChoice.then(() => { state.deferredInstallPrompt = null; });
+          } else {
+            openModal(`
+              <div class="px-6 py-4 bg-emerald-700 text-white flex items-center justify-between">
+                <h3 class="font-extrabold text-base">📲 تثبيت التطبيق على شاشة موبايلك</h3>
+                <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+              </div>
+              <div class="p-6 space-y-3 text-sm text-slate-700">
+                <p class="font-bold text-emerald-800">لإضافة «عيادة د/ آلاء إسماعيل» كأيقونة تطبيق على الموبايل:</p>
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
+                  <p class="font-extrabold">📱 أندرويد (Chrome):</p>
+                  <p>اضغطي على النقاط الثلاث <strong>(⋮)</strong> أعلى المتصفح ← اختاري <strong>«الإضافة إلى الشاشة الرئيسية / Install App»</strong>.</p>
+                </div>
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
+                  <p class="font-extrabold">🍏 آيفون (Safari):</p>
+                  <p>اضغطي على زر المشاركة <strong>(⬆️)</strong> أسفل الشاشة ← اختاري <strong>«إضافة إلى الصفحة الرئيسية / Add to Home Screen»</strong>.</p>
+                </div>
+              </div>
+            `);
+          }
         } else if (action === 'copy-patient-link') {
           const p = state.patients.find(x => x.id === btn.dataset.id);
           if (p) copyTextToClipboard(getPatientPortalUrl(p));
@@ -5299,6 +6135,37 @@
               ? `<span>🎯 <strong>الوزن المثالي المتوقع علمياً: ${ibw.ideal} كجم</strong> (النطاق الصحي: ${ibw.minHealthy} – ${ibw.maxHealthy} كجم)</span><button type="button" data-action="use-ideal-in-form" data-ideal="${ibw.ideal}" class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px]">اعتماده كهدف</button>`
               : `<span>أدخلي الطول والنوع لحساب الوزن المثالي المتوقع تلقائياً.</span>`;
           }
+        } else if (e.target.dataset && e.target.dataset.actionChange === 'set-patient-activity') {
+          const p = state.patients.find(x => x.id === e.target.dataset.id);
+          if (p) {
+            p.activityLevel = e.target.value;
+            savePatientToCloud(p);
+            showToast('تم تحديث مستوى النشاط وإعادة حساب السعرات', 'success');
+            render();
+          }
+        } else if (e.target.id === 'milestoneHideNameToggle') {
+          const p = state.patients.find(x => x.id === e.target.dataset.id) || getActivePortalPatient();
+          if (p) drawMilestoneCanvas(p, e.target.checked);
+        } else if (e.target.id === 'inBodyPhotoUpload') {
+          const file = e.target.files && e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            const img = new Image();
+            img.onload = () => {
+              const canvas = document.createElement('canvas');
+              const maxW = 420;
+              const scale = Math.min(1, maxW / img.width);
+              canvas.width = Math.round(img.width * scale);
+              canvas.height = Math.round(img.height * scale);
+              canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+              state.tempInBodyPhoto = canvas.toDataURL('image/jpeg', 0.72);
+              const prev = document.getElementById('inBodyPhotoPreview');
+              if (prev) { prev.src = state.tempInBodyPhoto; prev.classList.remove('hidden'); }
+            };
+            img.src = String(reader.result || '');
+          };
+          reader.readAsDataURL(file);
         } else if (e.target.id === 'productImageUpload') {
           const file = e.target.files && e.target.files[0];
           if (!file) return;
@@ -5663,9 +6530,78 @@
           const p = state.patients.find(x => x.id === form.dataset.patientId);
           if (!p) return;
           const fd = new FormData(form);
+          const editFuId = form.dataset.fuId;
           p.followUps = p.followUps || [];
-          p.followUps.push({ id: generateId('FU'), week: Number(fd.get('week')) || (p.followUps.length + 1), date: String(fd.get('date') || todayISO()), weight: Number(fd.get('weight')), waist: fd.get('waist') ? Number(fd.get('waist')) : '', abdomen: fd.get('abdomen') ? Number(fd.get('abdomen')) : '', hips: fd.get('hips') ? Number(fd.get('hips')) : '', arm: fd.get('arm') ? Number(fd.get('arm')) : '', thigh: fd.get('thigh') ? Number(fd.get('thigh')) : '', notes: String(fd.get('notes') || '').trim(), source: 'العيادة' });
-          savePatientToCloud(p); closeModal(); showToast('تم حفظ القياس الأسبوعي', 'success'); render();
+          const fuObj = {
+            id: editFuId || generateId('FU'),
+            week: Number(fd.get('week')) || (p.followUps.length + 1),
+            date: String(fd.get('date') || todayISO()),
+            weight: Number(fd.get('weight')),
+            waist: fd.get('waist') ? Number(fd.get('waist')) : '',
+            abdomen: fd.get('abdomen') ? Number(fd.get('abdomen')) : '',
+            hips: fd.get('hips') ? Number(fd.get('hips')) : '',
+            arm: fd.get('arm') ? Number(fd.get('arm')) : '',
+            thigh: fd.get('thigh') ? Number(fd.get('thigh')) : '',
+            notes: String(fd.get('notes') || '').trim(),
+            source: 'العيادة'
+          };
+          if (editFuId) {
+            const idx = p.followUps.findIndex(f => f.id === editFuId);
+            if (idx !== -1) p.followUps[idx] = fuObj;
+          } else {
+            p.followUps.push(fuObj);
+          }
+          savePatientToCloud(p); closeModal(); showToast(editFuId ? 'تم تعديل القياس وتحديث المنحنى ✅' : 'تم حفظ القياس الأسبوعي', 'success'); render();
+        } else if (form.id === 'inBodyRecordForm') {
+          const p = state.patients.find(x => x.id === form.dataset.patientId);
+          if (!p) return;
+          const fd = new FormData(form);
+          p.inbodyLogs = p.inbodyLogs || [];
+          p.inbodyLogs.push({
+            id: generateId('IB'),
+            date: String(fd.get('date') || todayISO()),
+            fatPercent: fd.get('fatPercent') ? Number(fd.get('fatPercent')) : '',
+            muscleKg: fd.get('muscleKg') ? Number(fd.get('muscleKg')) : '',
+            waterPercent: fd.get('waterPercent') ? Number(fd.get('waterPercent')) : '',
+            visceralFat: fd.get('visceralFat') ? Number(fd.get('visceralFat')) : '',
+            photoDataUrl: state.tempInBodyPhoto || '',
+            note: String(fd.get('note') || '').trim()
+          });
+          state.tempInBodyPhoto = null;
+          savePatientToCloud(p); closeModal(); showToast('تم حفظ قياس InBody بنجاح ✅', 'success'); render();
+        } else if (form.id === 'labTestRecordForm') {
+          const p = state.patients.find(x => x.id === form.dataset.patientId);
+          if (!p) return;
+          const fd = new FormData(form);
+          p.labTests = p.labTests || [];
+          p.labTests.push({
+            id: generateId('LAB'),
+            testName: String(fd.get('testName') || '').trim(),
+            value: String(fd.get('value') || '').trim(),
+            unit: String(fd.get('unit') || '').trim(),
+            date: String(fd.get('date') || todayISO()),
+            note: String(fd.get('note') || '').trim()
+          });
+          savePatientToCloud(p); closeModal(); showToast('تم حفظ التحليل الطبي بنجاح 🧪', 'success'); render();
+        } else if (form.id === 'bundleRecordForm') {
+          const fd = new FormData(form);
+          const editId = form.dataset.editId;
+          const payload = {
+            id: editId || generateId('BND'),
+            title: String(fd.get('title') || '').trim(),
+            subtitle: String(fd.get('subtitle') || '').trim(),
+            itemsText: String(fd.get('itemsText') || '').trim(),
+            originalPrice: roundMoney(fd.get('originalPrice')),
+            bundlePrice: roundMoney(fd.get('bundlePrice')),
+            badge: String(fd.get('badge') || '').trim()
+          };
+          if (editId) {
+            const idx = state.bundles.findIndex(x => x.id === editId);
+            if (idx !== -1) state.bundles[idx] = payload;
+          } else {
+            state.bundles.unshift(payload);
+          }
+          saveBundleToCloud(payload); closeModal(); showToast('تم حفظ الباقة المجمّعة بالستور 🎁', 'success'); render();
         } else if (form.id === 'patientSubmitFollowUpForm') {
           const p = getActivePortalPatient();
           const sub = p ? getSubscriptionStatus(p) : null;
@@ -5716,6 +6652,11 @@
         } else if (isPublicStoreUrl()) {
           state.portalMode = 'store'; state.isPreviewingPatient = false; render();
         }
+      });
+
+      window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        state.deferredInstallPrompt = e;
       });
 
       initState();
