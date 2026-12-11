@@ -54,10 +54,32 @@
     ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 999px; }
     #printArea { display: none; }
     @media print {
-      body { background: #ffffff !important; }
-      #appRoot, #toastContainer, #modalBackdrop { display: none !important; }
-      #printArea { display: block !important; padding: 0; margin: 0; color: #0f172a; }
-      @page { size: A4; margin: 12mm; }
+      html, body {
+        width: 100% !important;
+        height: auto !important;
+        min-height: 0 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #ffffff !important;
+        overflow: visible !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+      body > *:not(#printArea) { display: none !important; }
+      #printArea {
+        display: block !important;
+        width: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        color: #0f172a !important;
+        page-break-after: avoid !important;
+        break-after: avoid !important;
+      }
+      #printArea > div {
+        page-break-inside: avoid !important;
+        break-inside: avoid !important;
+      }
+      @page { size: A4 portrait; margin: 8mm; }
     }
   </style>
 </head>
@@ -184,6 +206,12 @@
       // =========================================================================
       // SAMPLE INITIAL DATA (PATIENTS, INVENTORY PRODUCTS, ORDERS)
       // =========================================================================
+      function isoDateOffset(daysOffset) {
+        const d = new Date();
+        d.setDate(d.getDate() + daysOffset);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      }
+
       function createSamplePatients() {
         return [
           {
@@ -197,6 +225,20 @@
             height: 164,
             initialWeight: 86.5,
             targetWeight: 68.0,
+            subscriptionDays: 7,
+            subscriptionStartDate: isoDateOffset(-5),
+            prescribedMeds: [
+              {
+                id: 'PMD-1',
+                productId: 'MED-GL-ACTIVE',
+                name: 'Active Pro Cap',
+                category: 'Golden Line',
+                image: DRUG_IMAGES.active_pro,
+                timing: 'كبسولة قبل الإفطار بـ 30 دقيقة مع كوبين ماء',
+                note: 'الالتزام بشرب 3 لتر ماء يومياً',
+                benefits: 'كبسولات للتخسيس وسد الشهية وحرق الدهون العنيدة.'
+              }
+            ],
             chronicDiseases: ['مقاومة أنسولين', 'تكيس مبايض'],
             otherDiseases: 'حساسية خفيفة من اللاكتوز',
             permanentMeds: [
@@ -243,6 +285,9 @@
             height: 178,
             initialWeight: 54.0,
             targetWeight: 68.0,
+            subscriptionDays: 7,
+            subscriptionStartDate: isoDateOffset(-6),
+            prescribedMeds: [],
             chronicDiseases: ['أنيميا', 'قولون'],
             otherDiseases: '',
             permanentMeds: [{ id: 'pm3', name: 'فيروترون (حديد)', dose: 'كبسولة بعد الغداء مع عصير برتقال' }],
@@ -1354,12 +1399,212 @@
         return `${s.remStrips} شريط`;
       }
 
+      const SUBSCRIPTION_OPTIONS = [
+        { days: 7, label: 'أسبوع (7 أيام)', shortLabel: 'أسبوع' },
+        { days: 14, label: 'أسبوعين (14 يوم)', shortLabel: 'أسبوعين' },
+        { days: 21, label: '3 أسابيع (21 يوم)', shortLabel: '3 أسابيع' },
+        { days: 30, label: 'شهر (30 يوم)', shortLabel: 'شهر' }
+      ];
+
+      function getSubscriptionLabel(days) {
+        const d = Number(days) || 7;
+        const found = SUBSCRIPTION_OPTIONS.find(o => o.days === d);
+        return found ? found.label : `${d} يوم`;
+      }
+
+      function addDaysToISO(isoStr, daysToAdd) {
+        const parts = String(isoStr || todayISO()).split('-').map(Number);
+        const dt = new Date(parts[0], (parts[1] || 1) - 1, parts[2] || 1);
+        dt.setDate(dt.getDate() + daysToAdd);
+        return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      }
+
+      function diffDaysISO(startISO, endISO) {
+        const p1 = String(startISO || todayISO()).split('-').map(Number);
+        const p2 = String(endISO || todayISO()).split('-').map(Number);
+        const d1 = new Date(p1[0], (p1[1] || 1) - 1, p1[2] || 1);
+        const d2 = new Date(p2[0], (p2[1] || 1) - 1, p2[2] || 1);
+        return Math.round((d2.getTime() - d1.getTime()) / 86400000);
+      }
+
+      function getSubscriptionStatus(patient) {
+        const totalDays = Number(patient.subscriptionDays) || 7;
+        let startDate = patient.subscriptionStartDate;
+        if (!startDate) {
+          if (patient.payments && patient.payments.length > 0) {
+            startDate = patient.payments[patient.payments.length - 1].date;
+          } else if (patient.createdAt) {
+            startDate = String(patient.createdAt).slice(0, 10);
+          } else {
+            startDate = todayISO();
+          }
+        }
+        const today = todayISO();
+        const elapsedRaw = diffDaysISO(startDate, today) + 1;
+        const elapsedDays = Math.max(1, elapsedRaw);
+        const endDate = addDaysToISO(startDate, totalDays - 1);
+        const daysRemaining = totalDays - elapsedDays;
+
+        const isExpired = elapsedDays > totalDays;
+        const isFinalDay = elapsedDays === totalDays;
+        const isDayBeforeEnd = elapsedDays === totalDays - 1;
+        const isWeeklyDay6 = !isExpired && !isFinalDay && (elapsedDays % 7 === 6);
+        const isWeighInDay = isDayBeforeEnd || isWeeklyDay6;
+
+        const latestFu = (patient.followUps && patient.followUps.length > 0) ? patient.followUps[patient.followUps.length - 1] : null;
+        const weighedToday = Boolean(latestFu && latestFu.date === today);
+
+        let status = 'active';
+        let label = `متبقي ${Math.max(0, daysRemaining)} يوم (اليوم ${elapsedDays} من ${totalDays})`;
+        let shortBadge = `اليوم ${elapsedDays}/${totalDays}`;
+        let badgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200';
+
+        if (isExpired) {
+          status = 'expired';
+          const overdue = elapsedDays - totalDays;
+          label = `انتهت المتابعة منذ ${overdue} ${overdue === 1 ? 'يوم' : 'أيام'}`;
+          shortBadge = `انتهى الاشتراك`;
+          badgeClass = 'bg-rose-600 text-white border-rose-600';
+        } else if (isFinalDay) {
+          status = 'final_day';
+          label = `اليوم الأخير في المتابعة (اليوم ${elapsedDays} من ${totalDays})`;
+          shortBadge = `اليوم الأخير (${elapsedDays}/${totalDays})`;
+          badgeClass = 'bg-rose-100 text-rose-800 border-rose-300';
+        } else if (isWeighInDay) {
+          status = 'day6';
+          label = isDayBeforeEnd
+            ? `اليوم قبل الأخير (اليوم ${elapsedDays} من ${totalDays}) — تذكير قياس الوزن`
+            : `اليوم السادس من الأسبوع — تذكير قياس الوزن`;
+          shortBadge = isDayBeforeEnd ? `اليوم ${elapsedDays}/${totalDays} • تذكير وزن` : `يوم 6 • تذكير وزن`;
+          badgeClass = 'bg-amber-100 text-amber-900 border-amber-300';
+        }
+
+        return {
+          totalDays,
+          durationLabel: getSubscriptionLabel(totalDays),
+          startDate,
+          endDate,
+          elapsedDays,
+          daysRemaining,
+          isExpired,
+          isFinalDay,
+          isDayBeforeEnd,
+          isWeighInDay,
+          weighedToday,
+          status,
+          label,
+          shortBadge,
+          badgeClass,
+          needsDoctorAlert: isWeighInDay || isFinalDay || isExpired
+        };
+      }
+
+      function buildWhatsAppDay6AlertLink(patient) {
+        const sub = getSubscriptionStatus(patient);
+        const portalUrl = getPatientPortalUrl(patient);
+        let msg = '';
+        if (sub.isExpired) {
+          msg =
+            `أهلاً بكِ يا ${patient.name} في عيادة ${CLINIC.doctorName} 🌿\n` +
+            `نود تذكيرك بأن فترة المتابعة الحالية (${sub.durationLabel}) قد انتهت بتاريخ ${sub.endDate}.\n` +
+            `لتجديد الاشتراك ومتابعة النظام الجديد، تواصلي معنا هنا على الواتساب 💚\n` +
+            `رابط صفحتك: ${portalUrl}`;
+        } else if (sub.isFinalDay) {
+          msg =
+            `أهلاً بكِ يا ${patient.name} في عيادة ${CLINIC.doctorName} 🌿\n` +
+            `تنبيه هام: اليوم هو *اليوم الأخير (اليوم ${sub.totalDays})* في فترة المتابعة الحالية!\n` +
+            `يرجى التأكد من قياس وزنكِ وتسجيله على صفحتكِ الآن، والتواصل معنا لتجديد الاشتراك للفترة القادمة 💚\n` +
+            `رابط صفحتك: ${portalUrl}`;
+        } else {
+          msg =
+            `أهلاً بكِ يا ${patient.name} في عيادة ${CLINIC.doctorName} 🌿\n` +
+            `🔔 *تذكير اليوم السادس:* يرجى قياس وزنكِ اليوم وتسجيله مباشرة على صفحتكِ بالرابط التالي، علماً بأن *غداً (اليوم السابع)* هو اليوم الأخير في فترة المتابعة الحالية.\n` +
+            `رابط تسجيل الوزن: ${portalUrl}\n` +
+            `بانتظار قياساتكِ يا بطلة 💚`;
+        }
+        return `https://wa.me/${formatPhoneForWhatsApp(patient.phone)}?text=${encodeURIComponent(msg)}`;
+      }
+
+      function calculateIdealWeight(heightCm, gender, currentWeight) {
+        const hCm = Number(heightCm) || 0;
+        if (hCm < 100 || hCm > 230) {
+          return { ideal: 0, minHealthy: 0, maxHealthy: 0, diffKg: 0, estWeeks: 0 };
+        }
+        const hM = hCm / 100;
+        const hIn = hCm / 2.54;
+        const isMale = String(gender || '').trim() === 'ذكر';
+        // Clinical Devine Formula + Healthy BMI Midpoint Blend
+        const devine = (isMale ? 50.0 : 45.5) + 2.3 * (hIn - 60);
+        const minHealthy = Math.round(18.5 * hM * hM * 10) / 10;
+        const maxHealthy = Math.round(24.9 * hM * hM * 10) / 10;
+        const bmiMid = (isMale ? 22.2 : 21.7) * hM * hM;
+        let idealRaw = (devine + bmiMid) / 2;
+        if (idealRaw < minHealthy) idealRaw = minHealthy + 1.0;
+        if (idealRaw > maxHealthy) idealRaw = maxHealthy - 1.0;
+        const ideal = Math.round(idealRaw * 10) / 10;
+        const curW = Number(currentWeight) || 0;
+        const diffKg = curW ? Math.round((curW - ideal) * 10) / 10 : 0;
+        const weeklyRate = diffKg > 0 ? 0.75 : 0.4;
+        const estWeeks = curW && Math.abs(diffKg) >= 0.5 ? Math.max(1, Math.ceil(Math.abs(diffKg) / weeklyRate)) : 0;
+        return { ideal, minHealthy, maxHealthy, diffKg, estWeeks };
+      }
+
+      function getTimingOptionsForProduct(product) {
+        const name = String(product?.name || '').toLowerCase();
+        const cat = String(product?.category || '').toLowerCase();
+        const sub = String(product?.subtitle || '').toLowerCase();
+
+        if (name.includes('gum') || name.includes('علكة') || sub.includes('علكة')) {
+          return [
+            'قطعة علكة قبل الوجبة الرئيسية بـ 20 دقيقة',
+            'قطعة علكة عند الشعور بالجوع بين الوجبات (حتى 2 يومياً)',
+            'قطعة علكة مساءً للتحكم في شهية السكريات'
+          ];
+        }
+        if (name.includes('coffee') || name.includes('parsley') || name.includes('celery') || name.includes('imtenan') || name.includes('dscafe') || cat.includes('مشروب') || cat.includes('أعشاب')) {
+          return [
+            'كوب صباحاً قبل الإفطار بـ 30 دقيقة بدون سكر',
+            'كوب قبل الغداء بـ 30 دقيقة بدون سكر',
+            'كوب صباحاً + كوب مساءً بعد العشاء بساعة',
+            'كوب قبل التمرين بـ 30 دقيقة'
+          ];
+        }
+        if (name.includes('konjac') || name.includes('husk') || name.includes('fiber') || sub.includes('ألياف')) {
+          return [
+            'كبسولتان قبل الغداء بـ 30 دقيقة مع كوبين ماء كبيرين',
+            'كبسولة قبل الإفطار + كبسولة قبل الغداء بـ 30 دقيقة مع ماء وفير',
+            'كبسولة قبل الوجبة الرئيسية بـ 20 دقيقة مع كوبين ماء'
+          ];
+        }
+        if (cat.includes('golden') || cat.includes('سد شهية') || cat.includes('حرق') || name.includes('slim') || name.includes('lipo') || name.includes('moringa') || name.includes('active') || name.includes('meso') || name.includes('reborn') || name.includes('zotreem') || name.includes('harva') || name.includes('fettarm') || name.includes('fat') || name.includes('strong') || name.includes('american') || name.includes('leanoza') || name.includes('brand')) {
+          return [
+            'كبسولة قبل الإفطار بـ 30 دقيقة مع كوبين ماء',
+            'كبسولة صباحاً على الريق قبل الإفطار بـ 45 دقيقة مع ماء وفير',
+            'كبسولة قبل الغداء بـ 30 دقيقة مع كوبين ماء',
+            'كبسولة قبل الإفطار بـ 30 دقيقة + كبسولة قبل العشاء بـ 30 دقيقة',
+            'كبسولة واحدة بعد الإفطار بساعة (للمعدة الحساسة)'
+          ];
+        }
+        return [
+          'كبسولة قبل الإفطار بـ 30 دقيقة مع كوبين ماء',
+          'كبسولة قبل الغداء بـ 30 دقيقة',
+          'كبسولة بعد الإفطار مباشرة',
+          'كبسولة بعد الغداء مباشرة',
+          'كبسولة قبل النوم بساعة مع كوب ماء'
+        ];
+      }
+
       function isProductPrescribedForPatient(product, patient) {
-        if (!patient || !patient.dietPlans || patient.dietPlans.length === 0) return false;
-        const latest = patient.dietPlans[patient.dietPlans.length - 1];
-        if (!latest || !Array.isArray(latest.meds)) return false;
+        if (!patient) return false;
+        const pId = String(product.id || '');
         const pName = String(product.name || '').trim().toLowerCase();
         const firstWord = pName.split(/\s+/)[0] || '';
+        if (Array.isArray(patient.prescribedMeds) && patient.prescribedMeds.some(m => (m.productId && m.productId === pId) || (String(m.name || '').trim().toLowerCase() === pName))) {
+          return true;
+        }
+        if (!patient.dietPlans || patient.dietPlans.length === 0) return false;
+        const latest = patient.dietPlans[patient.dietPlans.length - 1];
+        if (!latest || !Array.isArray(latest.meds)) return false;
         return latest.meds.some(m => {
           const mName = String(m.name || '').trim().toLowerCase();
           return mName && (mName.includes(pName) || pName.includes(mName) || (firstWord.length >= 4 && mName.includes(firstWord)));
@@ -1885,7 +2130,49 @@
           return matchQ && matchType && matchStatus;
         });
 
+        const alertPatients = state.patients
+          .map(p => ({ patient: p, sub: getSubscriptionStatus(p) }))
+          .filter(x => x.sub.needsDoctorAlert)
+          .sort((a, b) => (a.sub.daysRemaining - b.sub.daysRemaining));
+
+        const alertsPanelHtml = alertPatients.length > 0 ? `
+          <section class="rounded-2xl bg-gradient-to-l from-amber-50 via-rose-50/60 to-white border-2 border-amber-400 p-4 sm:p-5 shadow-sm space-y-3 fade-in">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5">
+                <div class="w-10 h-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <i data-lucide="bell-ring" class="w-5 h-5"></i>
+                </div>
+                <div>
+                  <h3 class="font-extrabold text-slate-900 text-sm sm:text-base">تنبيهات مواعيد انتهاء المتابعة وقياس الوزن (${alertPatients.length})</h3>
+                  <p class="text-xs text-slate-600">حالات في اليوم السادس (تذكير الوزن) أو اليوم الأخير أو انتهت مدة اشتراكها.</p>
+                </div>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              ${alertPatients.map(({ patient: ap, sub }) => `
+                <div class="bg-white rounded-xl border ${sub.isExpired || sub.isFinalDay ? 'border-rose-300' : 'border-amber-300'} p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <button type="button" data-action="open-patient-profile" data-id="${ap.id}" class="font-extrabold text-slate-800 hover:text-emerald-700 text-sm truncate">${escapeHtml(ap.name)}</button>
+                      <span class="px-2 py-0.5 rounded-full text-[11px] font-extrabold border ${sub.badgeClass}">${sub.shortBadge}</span>
+                    </div>
+                    <p class="text-[11px] text-slate-500 mt-0.5">${sub.label} • ينتهي: ${sub.endDate}</p>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <a href="${buildWhatsAppDay6AlertLink(ap)}" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1">
+                      <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
+                      <span>${sub.isExpired || sub.isFinalDay ? 'تنبيه تجديد' : 'تذكير اليوم 6'}</span>
+                    </a>
+                    <button type="button" data-action="open-patient-profile" data-id="${ap.id}" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold">إدارة الاشتراك</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </section>
+        ` : '';
+
         return `
+          ${alertsPanelHtml}
           <section class="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div class="card-soft p-4 sm:p-5 flex items-center justify-between">
               <div>
@@ -1979,9 +2266,13 @@
               </div>
 
               <div class="flex flex-wrap items-center gap-1.5">
+                ${(() => {
+                  const sub = getSubscriptionStatus(p);
+                  return `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border ${sub.badgeClass}"><i data-lucide="calendar-clock" class="w-3.5 h-3.5"></i> ${sub.shortBadge}</span>`;
+                })()}
                 ${p.followUpUnlocked
                   ? `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"><i data-lucide="unlock" class="w-3.5 h-3.5"></i> متابعة مفتوحة</span>`
-                  : `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200"><i data-lucide="lock" class="w-3.5 h-3.5"></i> مقفلة لحين السداد</span>`}
+                  : `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-slate-100 text-slate-600 border border-slate-200"><i data-lucide="lock" class="w-3.5 h-3.5"></i> مقفلة</span>`}
                 ${hasMedicalAlerts ? `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-600 text-white"><i data-lucide="alert-triangle" class="w-3.5 h-3.5"></i> تنبيه طبي</span>` : ''}
               </div>
 
@@ -2604,16 +2895,32 @@
                   </div>
                 </div>
 
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-xs text-slate-500">الابتدائي</p><p class="text-lg font-extrabold text-slate-800">${p.initialWeight} كجم</p></div>
-                  <div class="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                    <p class="text-xs text-slate-500">الحالي</p>
-                    <p class="text-lg font-extrabold ${isSlimming ? 'text-sky-700' : 'text-amber-700'}">${currentW} كجم</p>
-                    <p class="text-[11px] font-bold ${totalDiff === 0 ? 'text-slate-400' : ((isSlimming && totalDiff < 0) || (!isSlimming && totalDiff > 0) ? 'text-emerald-600' : 'text-rose-600')}">${totalDiff > 0 ? '+' + totalDiff : totalDiff} كجم</p>
-                  </div>
-                  <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-xs text-slate-500">المستهدف</p><p class="text-lg font-extrabold text-emerald-700">${p.targetWeight} كجم</p><p class="text-[11px] text-slate-500">متبقي ${progress.remaining} كجم</p></div>
-                  <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-xs text-slate-500">BMI</p><p class="text-lg font-extrabold text-slate-800">${bmi.value}</p><p class="text-[11px] font-bold text-slate-600">${bmi.label}</p></div>
-                </div>
+                ${(() => {
+                  const ibw = calculateIdealWeight(p.height, p.gender, currentW);
+                  return `
+                    <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                      <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-[11px] text-slate-500">الابتدائي</p><p class="text-base sm:text-lg font-extrabold text-slate-800">${p.initialWeight} كجم</p></div>
+                      <div class="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                        <p class="text-[11px] text-slate-500">الحالي</p>
+                        <p class="text-base sm:text-lg font-extrabold ${isSlimming ? 'text-sky-700' : 'text-amber-700'}">${currentW} كجم</p>
+                        <p class="text-[11px] font-bold ${totalDiff === 0 ? 'text-slate-400' : ((isSlimming && totalDiff < 0) || (!isSlimming && totalDiff > 0) ? 'text-emerald-600' : 'text-rose-600')}">${totalDiff > 0 ? '+' + totalDiff : totalDiff} كجم</p>
+                      </div>
+                      <div class="bg-emerald-50/70 rounded-xl p-3 border border-emerald-200">
+                        <p class="text-[11px] font-bold text-emerald-800">الوزن المثالي المتوقع</p>
+                        <p class="text-base sm:text-lg font-extrabold text-emerald-700">${ibw.ideal ? ibw.ideal + ' كجم' : '—'}</p>
+                        <p class="text-[10px] text-emerald-700/90 font-semibold">${ibw.ideal ? `النطاق: ${ibw.minHealthy}–${ibw.maxHealthy}` : ''}</p>
+                      </div>
+                      <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-[11px] text-slate-500">هدف البرنامج</p><p class="text-base sm:text-lg font-extrabold text-teal-700">${p.targetWeight} كجم</p><p class="text-[11px] text-slate-500">متبقي ${progress.remaining} كجم</p></div>
+                      <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-[11px] text-slate-500">BMI</p><p class="text-base sm:text-lg font-extrabold text-slate-800">${bmi.value}</p><p class="text-[11px] font-bold text-slate-600">${bmi.label}</p></div>
+                    </div>
+                    ${ibw.ideal && ibw.estWeeks > 0 ? `
+                      <div class="rounded-xl bg-teal-50/70 border border-teal-200 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span class="font-bold text-teal-900">🎯 التوقع العلمي للوزن المثالي: <strong>${ibw.ideal} كجم</strong> (الفرق الحالي: ${Math.abs(ibw.diffKg)} كجم • المدة المتوقعة بأمان: ~${ibw.estWeeks} أسبوع)</span>
+                        ${Math.abs(Number(p.targetWeight) - ibw.ideal) >= 0.5 ? `<button type="button" data-action="apply-ideal-target" data-id="${p.id}" data-ideal="${ibw.ideal}" class="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold text-[11px]">اعتماد ${ibw.ideal} كجم كهدف</button>` : ''}
+                      </div>
+                    ` : ''}
+                  `;
+                })()}
 
                 <div>
                   <div class="flex items-center justify-between text-xs font-bold mb-1.5">
@@ -2624,36 +2931,53 @@
                 </div>
               </div>
 
-              <div class="card-soft p-5 flex flex-col justify-between gap-4 border-2 ${p.followUpUnlocked ? 'border-emerald-500 bg-emerald-50/30' : 'border-rose-300 bg-rose-50/30'}">
-                <div>
-                  <div class="flex items-center justify-between gap-2 mb-2">
-                    <h3 class="font-extrabold text-slate-800 text-sm">رسوم المتابعة الأسبوعية</h3>
-                    <span class="px-2.5 py-1 rounded-full text-xs font-extrabold ${p.followUpUnlocked ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'}">${p.followUpUnlocked ? '🔓 مفتوح' : '🔒 مقفل'}</span>
-                  </div>
-                  <p class="text-xs text-slate-600 leading-relaxed">${p.followUpUnlocked ? 'نموذج إدخال الوزن والمقاسات مفتوح الآن لدى الحالة وسيُغلق تلقائياً فور الإرسال.' : 'خانة تسجيل الوزن مقفلة لحين تأكيد سداد رسوم المتابعة الأسبوعية.'}</p>
-                </div>
-
-                ${!p.followUpUnlocked ? `
-                  <form id="unlockFollowUpForm" data-id="${p.id}" class="space-y-2.5">
-                    <div class="grid grid-cols-2 gap-2">
-                      <div>
-                        <label class="block text-[11px] font-bold text-slate-600 mb-1">قيمة الرسوم (ج.م)</label>
-                        <input id="feeAmountInput" type="number" min="0" step="10" value="150" required class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold" />
+              ${(() => {
+                const sub = getSubscriptionStatus(p);
+                return `
+                  <div class="card-soft p-5 flex flex-col justify-between gap-3.5 border-2 ${sub.isExpired ? 'border-rose-500 bg-rose-50/30' : (sub.isFinalDay || sub.isWeighInDay ? 'border-amber-400 bg-amber-50/30' : 'border-emerald-500 bg-emerald-50/20')}">
+                    <div class="space-y-2">
+                      <div class="flex items-center justify-between gap-2">
+                        <h3 class="font-extrabold text-slate-800 text-sm">اشتراك المتابعة والمدة</h3>
+                        <span class="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${sub.badgeClass}">${sub.shortBadge}</span>
                       </div>
-                      <div>
-                        <label class="block text-[11px] font-bold text-slate-600 mb-1">ملاحظة</label>
-                        <input id="feeNoteInput" type="text" placeholder="فودافون كاش" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm" />
+                      <div class="text-xs bg-white rounded-xl p-2.5 border border-slate-200 space-y-1">
+                        <div class="flex justify-between"><span class="text-slate-500">المدة الحالية:</span><strong class="text-slate-800">${sub.durationLabel}</strong></div>
+                        <div class="flex justify-between"><span class="text-slate-500">من ${sub.startDate}</span><strong class="text-emerald-700">إلى ${sub.endDate}</strong></div>
+                        <div class="flex justify-between"><span class="text-slate-500">خانة تسجيل الوزن:</span><strong class="${p.followUpUnlocked || sub.isWeighInDay || sub.isFinalDay ? 'text-emerald-700' : 'text-rose-600'}">${p.followUpUnlocked || sub.isWeighInDay || sub.isFinalDay ? '🔓 مفتوحة للمريضة' : '🔒 مقفلة'}</strong></div>
                       </div>
                     </div>
-                    <button type="submit" class="w-full btn-primary py-2.5 rounded-xl text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2"><i data-lucide="unlock" class="w-4 h-4"></i> تأكيد الدفع وفتح المتابعة</button>
-                  </form>
-                ` : `
-                  <div class="space-y-2">
-                    <div class="text-xs bg-white rounded-xl p-2.5 border border-emerald-200 text-emerald-800 font-semibold">كود الملف: <span class="font-mono font-extrabold" dir="ltr">${escapeHtml(p.token)}</span></div>
-                    <button type="button" data-action="lock-followup" data-id="${p.id}" class="w-full bg-rose-600 hover:bg-rose-700 text-white py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2"><i data-lucide="lock" class="w-4 h-4"></i> قفل المتابعة يدوياً</button>
+
+                    <form id="unlockFollowUpForm" data-id="${p.id}" class="space-y-2.5">
+                      <div>
+                        <label class="block text-[11px] font-bold text-slate-600 mb-1">تحكم في مدة الاشتراك</label>
+                        <select id="subscriptionDaysSelect" name="subscriptionDays" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm font-extrabold text-slate-800">
+                          ${SUBSCRIPTION_OPTIONS.map(opt => `<option value="${opt.days}" ${sub.totalDays === opt.days ? 'selected' : ''}>${opt.label}</option>`).join('')}
+                        </select>
+                      </div>
+                      <div class="grid grid-cols-2 gap-2">
+                        <div>
+                          <label class="block text-[11px] font-bold text-slate-600 mb-1">بداية الاشتراك</label>
+                          <input id="subscriptionStartInput" name="subscriptionStartDate" type="date" value="${todayISO()}" class="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold" />
+                        </div>
+                        <div>
+                          <label class="block text-[11px] font-bold text-slate-600 mb-1">الرسوم (ج.م)</label>
+                          <input id="feeAmountInput" type="number" min="0" step="10" value="150" class="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold" />
+                        </div>
+                      </div>
+                      <input id="feeNoteInput" type="text" placeholder="ملاحظة (مثال: فودافون كاش / كاش)" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs" />
+                      <button type="submit" class="w-full btn-primary py-2 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> تجديد / تفعيل الاشتراك وفتح المتابعة</button>
+                    </form>
+
+                    <div class="flex items-center gap-1.5">
+                      <a href="${buildWhatsAppDay6AlertLink(p)}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-2 px-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-extrabold inline-flex items-center justify-center gap-1">
+                        <i data-lucide="bell" class="w-3.5 h-3.5"></i>
+                        <span>${sub.isExpired || sub.isFinalDay ? 'تنبيه انتهاء واتساب' : 'تنبيه اليوم 6 واتساب'}</span>
+                      </a>
+                      ${p.followUpUnlocked ? `<button type="button" data-action="lock-followup" data-id="${p.id}" class="py-2 px-2.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-700 text-[11px] font-bold">قفل</button>` : ''}
+                    </div>
                   </div>
-                `}
-              </div>
+                `;
+              })()}
             </div>
 
             <div class="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
@@ -2728,8 +3052,59 @@
       function renderDietAndMedsTab(p) {
         const plans = p.dietPlans || [];
         const latestPlan = plans.length > 0 ? plans[plans.length - 1] : null;
+        const storeMeds = p.prescribedMeds || [];
         return `
           <div class="space-y-5">
+            <!-- Prescribed Store Medications Card -->
+            <div class="card-soft p-5 space-y-4 border-2 border-sky-200 bg-gradient-to-l from-sky-50/50 to-white">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 class="font-extrabold text-slate-800 text-base flex items-center gap-2">
+                    <i data-lucide="pill" class="w-5 h-5 text-sky-600"></i>
+                    <span>الأدوية الموصوفة للحالة من الستور (${storeMeds.length})</span>
+                  </h3>
+                  <p class="text-xs text-slate-500 mt-0.5">اختاري الدواء من الستور وحددي موعد الجرعة المناسب ليظهر مباشرة في صفحة المريضة بالصورة والتعليمات.</p>
+                </div>
+                <button type="button" data-action="open-prescribe-store-med-modal" data-id="${p.id}" class="bg-sky-600 hover:bg-sky-700 text-white px-4 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs transition">
+                  <i data-lucide="plus-circle" class="w-4 h-4"></i>
+                  <span>اختيار دواء من الستور</span>
+                </button>
+              </div>
+              ${storeMeds.length === 0 ? `
+                <div class="rounded-xl bg-white border border-dashed border-sky-200 p-5 text-center text-xs text-slate-500">
+                  لم يتم وصف أدوية من الستور لهذه الحالة بعد. اضغطي على <strong>«اختيار دواء من الستور»</strong> لإضافة دواء وتحديد موعده.
+                </div>
+              ` : `
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  ${storeMeds.map(m => {
+                    const liveProd = state.products.find(pr => pr.id === m.productId);
+                    const imgSrc = (liveProd && liveProd.image) || m.image || BOX_IMAGES.emerald;
+                    return `
+                      <div class="bg-white rounded-2xl border border-sky-200/80 p-3.5 flex items-start gap-3 shadow-xs">
+                        <div class="w-16 h-16 rounded-xl bg-white border border-slate-100 p-1 flex items-center justify-center shrink-0 overflow-hidden">
+                          <img src="${imgSrc}" alt="${escapeHtml(m.name)}" class="w-full h-full object-contain" />
+                        </div>
+                        <div class="flex-1 min-w-0 space-y-1">
+                          <div class="flex items-start justify-between gap-2">
+                            <h4 class="font-extrabold text-slate-800 text-sm leading-snug">${escapeHtml(m.name)}</h4>
+                            <div class="flex items-center gap-1 shrink-0">
+                              <button type="button" data-action="edit-prescribed-med" data-id="${p.id}" data-med-id="${m.id}" class="p-1.5 rounded-lg bg-slate-100 hover:bg-sky-100 text-slate-600 hover:text-sky-700" title="تعديل الموعد"><i data-lucide="edit-2" class="w-3.5 h-3.5"></i></button>
+                              <button type="button" data-action="delete-prescribed-med" data-id="${p.id}" data-med-id="${m.id}" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600" title="حذف"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+                            </div>
+                          </div>
+                          <div class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-50 text-sky-800 border border-sky-200 text-xs font-bold">
+                            <i data-lucide="clock" class="w-3.5 h-3.5 shrink-0"></i>
+                            <span>${escapeHtml(m.timing || '')}</span>
+                          </div>
+                          ${m.note ? `<p class="text-[11px] text-slate-600">📌 ${escapeHtml(m.note)}</p>` : ''}
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              `}
+            </div>
+
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 class="font-extrabold text-slate-800 text-base">الأنظمة الغذائية والأدوية الموصوفة</h3>
@@ -2856,33 +3231,139 @@
         const currentW = getCurrentWeight(patient);
         const bmi = calculateBMI(currentW, patient.height);
         const progress = calculateProgress(patient);
+        const ibw = calculateIdealWeight(patient.height, patient.gender, currentW);
+        const sub = getSubscriptionStatus(patient);
         const isSlimming = patient.type === 'تخسيس';
         const latestPlan = patient.dietPlans && patient.dietPlans.length > 0 ? patient.dietPlans[patient.dietPlans.length - 1] : null;
+        const storeMeds = patient.prescribedMeds || [];
+        const canLogWeightNow = Boolean(patient.followUpUnlocked || sub.isWeighInDay || sub.isFinalDay);
+
+        let subBannerHtml = '';
+        if (sub.isWeighInDay) {
+          subBannerHtml = `
+            <section class="rounded-2xl bg-gradient-to-l from-amber-50 via-amber-100/70 to-white border-2 border-amber-400 p-4 sm:p-5 shadow-sm fade-in">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="flex items-start gap-3">
+                  <div class="w-11 h-11 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0"><i data-lucide="bell-ring" class="w-5 h-5"></i></div>
+                  <div>
+                    <h3 class="font-extrabold text-amber-950 text-sm sm:text-base">🔔 تنبيه هام (اليوم السادس — قبل الأخير في المتابعة)</h3>
+                    <p class="text-xs sm:text-sm text-amber-900 mt-1 leading-relaxed">
+                      يرجى قياس وزنكِ اليوم وتسجيله مباشرة في خانة <strong>تسجيل الوزن بالأسفل</strong>، علماً بأن <strong>غداً (اليوم ${sub.totalDays})</strong> هو اليوم الأخير في فترة المتابعة الحالية (${sub.durationLabel}).
+                    </p>
+                  </div>
+                </div>
+                <a href="#patientWeighInSection" class="shrink-0 bg-amber-600 hover:bg-amber-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold text-center">سجلي وزنكِ الآن ⚖️</a>
+              </div>
+            </section>
+          `;
+        } else if (sub.isFinalDay) {
+          subBannerHtml = `
+            <section class="rounded-2xl bg-gradient-to-l from-rose-50 via-amber-50 to-white border-2 border-rose-400 p-4 sm:p-5 shadow-sm fade-in">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="flex items-start gap-3">
+                  <div class="w-11 h-11 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0"><i data-lucide="calendar-alert" class="w-5 h-5"></i></div>
+                  <div>
+                    <h3 class="font-extrabold text-rose-950 text-sm sm:text-base">⏰ اليوم هو اليوم الأخير في فترة المتابعة الحالية (اليوم ${sub.totalDays} من ${sub.totalDays})</h3>
+                    <p class="text-xs sm:text-sm text-rose-900 mt-1 leading-relaxed">
+                      تأكدي من تسجيل وزنكِ بالأسفل، وتواصلي مع ${CLINIC.doctorName} لتجديد اشتراك المتابعة للفترة القادمة.
+                    </p>
+                  </div>
+                </div>
+                <a href="https://wa.me/${CLINIC.whatsappIntl}?text=${encodeURIComponent('مرحباً د/ الاء، اليوم آخر يوم في متابعتي وأود تجديد الاشتراك. الاسم: ' + patient.name)}" target="_blank" rel="noopener noreferrer" class="shrink-0 bg-rose-600 hover:bg-rose-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold text-center">تجديد الاشتراك واتساب</a>
+              </div>
+            </section>
+          `;
+        } else if (sub.isExpired) {
+          subBannerHtml = `
+            <section class="rounded-2xl bg-rose-50 border-2 border-rose-400 p-4 sm:p-5 shadow-sm fade-in">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="flex items-start gap-3">
+                  <div class="w-11 h-11 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0"><i data-lucide="clock" class="w-5 h-5"></i></div>
+                  <div>
+                    <h3 class="font-extrabold text-rose-950 text-sm sm:text-base">انتهت فترة المتابعة الحالية (${sub.endDate})</h3>
+                    <p class="text-xs sm:text-sm text-rose-900 mt-1">يمكنكِ التواصل مع ${CLINIC.doctorName} لتجديد اشتراك المتابعة وتحديث نظامكِ الغذائي.</p>
+                  </div>
+                </div>
+                <a href="https://wa.me/${CLINIC.whatsappIntl}?text=${encodeURIComponent('مرحباً د/ الاء، أود تجديد اشتراك المتابعة. الاسم: ' + patient.name)}" target="_blank" rel="noopener noreferrer" class="shrink-0 bg-rose-600 hover:bg-rose-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold text-center">تجديد الاشتراك واتساب</a>
+              </div>
+            </section>
+          `;
+        }
+
+        const prescribedStoreMedsHtml = storeMeds.length > 0 ? `
+          <section class="card-soft p-5 sm:p-6 space-y-4 border-2 border-sky-200 bg-gradient-to-l from-sky-50/40 to-white">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-sky-100 pb-3">
+              <div>
+                <h3 class="font-extrabold text-slate-800 text-base sm:text-lg flex items-center gap-2">
+                  <i data-lucide="pill" class="w-5 h-5 text-sky-600"></i>
+                  <span>أدويتكِ الموصوفة من ${CLINIC.doctorName}</span>
+                </h3>
+                <p class="text-xs text-slate-500 mt-0.5">التزمي بمواعيد الجرعات المحددة أدناه لأفضل نتيجة بأمان.</p>
+              </div>
+              <button type="button" data-action="set-patient-portal-tab" data-tab="store" class="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition">
+                <i data-lucide="shopping-bag" class="w-3.5 h-3.5"></i>
+                <span>اطلبيها من الستور</span>
+              </button>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              ${storeMeds.map(m => {
+                const liveProd = state.products.find(pr => pr.id === m.productId);
+                const imgSrc = (liveProd && liveProd.image) || m.image || BOX_IMAGES.emerald;
+                const ben = (liveProd && liveProd.benefits) || m.benefits || '';
+                return `
+                  <div class="bg-white rounded-2xl border border-sky-200 p-3.5 flex items-start gap-3.5 shadow-xs">
+                    <div class="w-20 h-20 rounded-xl bg-white border border-slate-100 p-1.5 flex items-center justify-center shrink-0 overflow-hidden">
+                      <img src="${imgSrc}" alt="${escapeHtml(m.name)}" class="w-full h-full object-contain" />
+                    </div>
+                    <div class="flex-1 min-w-0 space-y-1.5">
+                      <h4 class="font-extrabold text-slate-800 text-sm sm:text-base leading-snug">${escapeHtml(m.name)}</h4>
+                      <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-extrabold">
+                        <i data-lucide="clock" class="w-3.5 h-3.5 shrink-0"></i>
+                        <span>${escapeHtml(m.timing || '')}</span>
+                      </div>
+                      ${m.note ? `<p class="text-xs text-amber-800 bg-amber-50 rounded-lg px-2.5 py-1 font-semibold">📌 ${escapeHtml(m.note)}</p>` : ''}
+                      ${ben ? `<p class="text-[11px] text-slate-600 leading-relaxed line-clamp-2">${escapeHtml(ben)}</p>` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </section>
+        ` : '';
 
         return `
+          ${subBannerHtml}
+
           <section class="card-soft p-5 sm:p-6 space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p class="text-xs font-bold text-emerald-700">ملف المتابعة الشخصي</p>
-                <h2 class="text-xl sm:text-2xl font-extrabold text-slate-800 mt-0.5">أهلاً بك يا ${escapeHtml(patient.name)}</h2>
+                <p class="text-xs font-bold text-emerald-700">ملف المتابعة الشخصي • ${sub.durationLabel} (${sub.shortBadge})</p>
+                <h2 class="text-xl sm:text-2xl font-extrabold text-slate-800 mt-0.5">أهلاً بكِ يا ${escapeHtml(patient.name)}</h2>
               </div>
               <span class="px-3 py-1 rounded-full text-xs font-bold border ${isSlimming ? 'bg-sky-50 text-sky-700 border-sky-200' : 'bg-amber-50 text-amber-700 border-amber-200'}">برنامج ${escapeHtml(patient.type)}</span>
             </div>
 
-            <div class="grid grid-cols-3 gap-3 text-center">
-              <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-xs text-slate-500">وزنك الحالي</p><p class="text-lg sm:text-xl font-extrabold">${currentW} كجم</p></div>
-              <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-xs text-slate-500">المستهدف</p><p class="text-lg sm:text-xl font-extrabold text-emerald-700">${patient.targetWeight} كجم</p></div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
+              <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-xs text-slate-500">وزنكِ الحالي</p><p class="text-lg sm:text-xl font-extrabold">${currentW} كجم</p></div>
+              <div class="bg-emerald-50 rounded-xl p-3 border border-emerald-200">
+                <p class="text-xs font-bold text-emerald-800">الوزن المثالي المتوقع</p>
+                <p class="text-lg sm:text-xl font-extrabold text-emerald-700">${ibw.ideal ? ibw.ideal + ' كجم' : '—'}</p>
+                ${ibw.ideal ? `<p class="text-[10px] font-semibold text-emerald-700">النطاق: ${ibw.minHealthy}–${ibw.maxHealthy}</p>` : ''}
+              </div>
+              <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-xs text-slate-500">هدفكِ الحالي</p><p class="text-lg sm:text-xl font-extrabold text-teal-700">${patient.targetWeight} كجم</p></div>
               <div class="bg-slate-50 rounded-xl p-3 border border-slate-100"><p class="text-xs text-slate-500">BMI</p><p class="text-lg sm:text-xl font-extrabold">${bmi.value}</p><p class="text-[11px] font-bold text-slate-500">${bmi.label}</p></div>
             </div>
 
             <div>
-              <div class="flex items-center justify-between text-xs font-bold mb-1.5"><span>نسبة إنجازك نحو الهدف</span><span class="text-emerald-700">${progress.percent}%</span></div>
+              <div class="flex items-center justify-between text-xs font-bold mb-1.5"><span>نسبة إنجازكِ نحو الهدف</span><span class="text-emerald-700">${progress.percent}%</span></div>
               <div class="w-full h-3 rounded-full bg-slate-100 overflow-hidden"><div class="h-full rounded-full ${isSlimming ? 'bg-sky-600' : 'bg-amber-500'}" style="width: ${progress.percent}%"></div></div>
             </div>
           </section>
 
-          <section class="card-soft p-5 sm:p-6 border-2 ${patient.followUpUnlocked ? 'border-emerald-500' : 'border-rose-300 bg-rose-50/30'}">
-            ${patient.followUpUnlocked ? `
+          ${prescribedStoreMedsHtml}
+
+          <section id="patientWeighInSection" class="card-soft p-5 sm:p-6 border-2 ${canLogWeightNow ? 'border-emerald-500' : 'border-rose-300 bg-rose-50/30'}">
+            ${canLogWeightNow ? `
               <div class="flex items-center gap-2.5 mb-4">
                 <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0"><i data-lucide="unlock" class="w-5 h-5"></i></div>
                 <div>
@@ -3182,25 +3663,76 @@
         if (!canvas || !window.Chart || !patient) return;
 
         const followUps = patient.followUps || [];
-        const labels = followUps.length > 0 ? followUps.map(f => `أسبوع ${f.week} (${f.date})`) : ['البداية'];
-        const weights = followUps.length > 0 ? followUps.map(f => f.weight) : [patient.initialWeight];
-        const targetLine = labels.map(() => patient.targetWeight);
+        const baseLabels = followUps.length > 0 ? followUps.map(f => `أسبوع ${f.week} (${f.date})`) : ['البداية'];
+        const baseWeights = followUps.length > 0 ? followUps.map(f => Number(f.weight)) : [Number(patient.initialWeight)];
+        const currentW = getCurrentWeight(patient);
+        const ibw = calculateIdealWeight(patient.height, patient.gender, currentW);
+        const idealVal = ibw.ideal || Number(patient.targetWeight) || currentW;
+        const targetVal = Number(patient.targetWeight) || idealVal;
+
+        const labels = [...baseLabels, `🎯 هدفنا (المثالي ${idealVal} كجم)`];
+        const actualWeights = [...baseWeights, null];
+        const idealGoalLine = labels.map(() => idealVal);
+        const idealGoalPoint = labels.map((_, idx) => idx === labels.length - 1 ? idealVal : null);
         const lineColor = patient.type === 'تخسيس' ? '#0284c7' : '#d97706';
+
+        const datasets = [
+          {
+            label: 'الوزن الفعلي (كجم)',
+            data: actualWeights,
+            borderColor: lineColor,
+            backgroundColor: patient.type === 'تخسيس' ? 'rgba(2,132,199,0.12)' : 'rgba(217,119,6,0.12)',
+            borderWidth: 3,
+            pointBackgroundColor: '#fff',
+            pointBorderColor: lineColor,
+            pointBorderWidth: 3,
+            pointRadius: 5,
+            tension: 0.3,
+            fill: true
+          },
+          {
+            label: `🎯 الهدف: الوزن المثالي (${idealVal} كجم)`,
+            data: idealGoalLine,
+            borderColor: '#059669',
+            borderWidth: 2.5,
+            borderDash: [7, 5],
+            pointRadius: labels.map((_, idx) => idx === labels.length - 1 ? 7 : 0),
+            pointBackgroundColor: '#059669',
+            pointBorderColor: '#ffffff',
+            pointBorderWidth: 2,
+            fill: false
+          }
+        ];
+
+        if (Math.abs(targetVal - idealVal) >= 0.5) {
+          datasets.push({
+            label: `الوزن المستهدف المخصص (${targetVal} كجم)`,
+            data: labels.map(() => targetVal),
+            borderColor: '#7c3aed',
+            borderWidth: 2,
+            borderDash: [3, 4],
+            pointRadius: 0,
+            fill: false
+          });
+        }
+
+        const allNums = [...baseWeights, idealVal, targetVal].filter(n => typeof n === 'number' && !isNaN(n));
+        const minY = Math.max(20, Math.floor(Math.min(...allNums) - 3));
+        const maxY = Math.ceil(Math.max(...allNums) + 3);
 
         state.weightChartInstance = new window.Chart(canvas.getContext('2d'), {
           type: 'line',
-          data: {
-            labels,
-            datasets: [
-              { label: 'الوزن (كجم)', data: weights, borderColor: lineColor, backgroundColor: patient.type === 'تخسيس' ? 'rgba(2,132,199,0.12)' : 'rgba(217,119,6,0.12)', borderWidth: 3, pointBackgroundColor: '#fff', pointBorderColor: lineColor, pointBorderWidth: 3, pointRadius: 5, tension: 0.3, fill: true },
-              { label: 'الوزن المستهدف (كجم)', data: targetLine, borderColor: '#059669', borderWidth: 2, borderDash: [6, 6], pointRadius: 0, fill: false }
-            ]
-          },
+          data: { labels, datasets },
           options: {
             responsive: true,
             maintainAspectRatio: false,
-            plugins: { legend: { position: 'top', labels: { font: { family: 'Cairo', size: 12, weight: 'bold' } } } },
-            scales: { y: { grid: { color: '#f1f5f9' } }, x: { grid: { display: false } } }
+            plugins: {
+              legend: { position: 'top', labels: { font: { family: 'Cairo', size: 12, weight: 'bold' } } }
+            },
+            scales: {
+              y: { suggestedMin: minY, suggestedMax: maxY, grid: { color: '#f1f5f9' } },
+              x: { grid: { display: false } }
+            }
           }
         });
       }
@@ -3495,9 +4027,23 @@
                 <div><label class="block text-xs font-bold mb-1">النوع</label><select name="gender" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm bg-white"><option value="أنثى" ${p.gender === 'أنثى' ? 'selected' : ''}>أنثى</option><option value="ذكر" ${p.gender === 'ذكر' ? 'selected' : ''}>ذكر</option></select></div>
               </div>
               <div><label class="block text-xs font-bold mb-1">نوع البرنامج *</label><select name="type" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm bg-white font-bold"><option value="تخسيس" ${p.type === 'تخسيس' ? 'selected' : ''}>تخسيس</option><option value="نحافة" ${p.type === 'نحافة' ? 'selected' : ''}>نحافة</option></select></div>
-              <div><label class="block text-xs font-bold mb-1">الطول (سم) *</label><input name="height" type="number" min="80" max="230" required value="${escapeHtml(p.height)}" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" /></div>
-              <div><label class="block text-xs font-bold mb-1">الوزن الابتدائي (كجم) *</label><input name="initialWeight" type="number" step="0.1" required value="${escapeHtml(p.initialWeight)}" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" /></div>
-              <div><label class="block text-xs font-bold mb-1">الوزن المستهدف (كجم) *</label><input name="targetWeight" type="number" step="0.1" required value="${escapeHtml(p.targetWeight)}" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الطول (سم) *</label><input id="patientHeightInput" name="height" type="number" min="80" max="230" required value="${escapeHtml(p.height)}" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الوزن الابتدائي (كجم) *</label><input id="patientInitWeightInput" name="initialWeight" type="number" step="0.1" required value="${escapeHtml(p.initialWeight)}" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" /></div>
+              <div><label class="block text-xs font-bold mb-1">الوزن المستهدف (كجم) *</label><input id="patientTargetWeightInput" name="targetWeight" type="number" step="0.1" required value="${escapeHtml(p.targetWeight)}" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" /></div>
+              <div>
+                <label class="block text-xs font-bold mb-1">مدة الاشتراك</label>
+                <select name="subscriptionDays" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm bg-white font-bold">
+                  ${SUBSCRIPTION_OPTIONS.map(opt => `<option value="${opt.days}" ${(Number(p.subscriptionDays) || 7) === opt.days ? 'selected' : ''}>${opt.label}</option>`).join('')}
+                </select>
+              </div>
+              <div id="idealWeightLiveHint" class="sm:col-span-2 rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                ${(() => {
+                  const ibw = calculateIdealWeight(p.height, p.gender, p.initialWeight);
+                  return ibw.ideal
+                    ? `<span>🎯 <strong>الوزن المثالي المتوقع علمياً: ${ibw.ideal} كجم</strong> (النطاق الصحي: ${ibw.minHealthy} – ${ibw.maxHealthy} كجم)</span><button type="button" data-action="use-ideal-in-form" data-ideal="${ibw.ideal}" class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px]">اعتماده كهدف</button>`
+                    : `<span>أدخلي الطول والنوع لحساب الوزن المثالي المتوقع تلقائياً.</span>`;
+                })()}
+              </div>
             </div>
 
             <div class="rounded-2xl bg-rose-50/70 border border-rose-200 p-4 space-y-3">
@@ -3799,39 +4345,126 @@
         `);
       }
 
+      function openPrescribeStoreMedModal(patient, existingMed) {
+        const isEdit = Boolean(existingMed);
+        const firstProd = (isEdit && state.products.find(pr => pr.id === existingMed.productId)) || state.products[0];
+        const timings = getTimingOptionsForProduct(firstProd);
+        const existingTiming = isEdit ? (existingMed.timing || '') : timings[0];
+        const isCustomTiming = isEdit && existingTiming && !timings.includes(existingTiming);
+
+        openModal(`
+          <div class="px-6 py-4 bg-sky-700 text-white flex items-center justify-between">
+            <h3 class="font-extrabold text-base">${isEdit ? 'تعديل موعد الدواء الموصوف' : 'اختيار دواء من الستور لصفحة المريضة'}</h3>
+            <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+          <form id="prescribeStoreMedForm" data-patient-id="${patient.id}" data-edit-med-id="${isEdit ? existingMed.id : ''}" class="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
+            <div>
+              <label class="block text-xs font-extrabold text-slate-700 mb-1.5">اختاري الدواء من أصناف الستور *</label>
+              <select id="prescribeProductSelect" name="productId" required class="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-800">
+                ${state.products.map(pr => `<option value="${pr.id}" ${firstProd && pr.id === firstProd.id ? 'selected' : ''}>${escapeHtml(pr.name)} — (${escapeHtml(pr.category)})</option>`).join('')}
+              </select>
+            </div>
+
+            ${firstProd ? `
+              <div id="prescribeProductPreview" class="rounded-2xl bg-slate-50 border border-slate-200 p-3 flex items-center gap-3">
+                <img id="prescribeProductImg" src="${firstProd.image || BOX_IMAGES.emerald}" alt="" class="w-16 h-16 rounded-xl bg-white border border-slate-200 object-contain p-1 shrink-0" />
+                <div class="min-w-0">
+                  <p id="prescribeProductTitle" class="font-extrabold text-slate-800 text-sm">${escapeHtml(firstProd.name)}</p>
+                  <p id="prescribeProductBenefits" class="text-xs text-slate-600 mt-0.5 line-clamp-2">${escapeHtml(firstProd.benefits || firstProd.subtitle || '')}</p>
+                </div>
+              </div>
+            ` : ''}
+
+            <div>
+              <label class="block text-xs font-extrabold text-slate-700 mb-1.5">موعد الجرعة المناسب لهذا الدواء *</label>
+              <select id="prescribeTimingSelect" name="timingSelect" class="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-emerald-900">
+                ${timings.map(t => `<option value="${escapeHtml(t)}" ${!isCustomTiming && existingTiming === t ? 'selected' : ''}>⏰ ${escapeHtml(t)}</option>`).join('')}
+                <option value="__custom__" ${isCustomTiming ? 'selected' : ''}>✍️ كتابة موعد / جرعة مخصصة...</option>
+              </select>
+            </div>
+
+            <div id="prescribeCustomTimingWrap" class="${isCustomTiming ? '' : 'hidden'}">
+              <label class="block text-xs font-bold text-slate-600 mb-1">اكتبي الموعد والجرعة المخصصة</label>
+              <input id="prescribeCustomTimingInput" name="customTiming" type="text" value="${isCustomTiming ? escapeHtml(existingTiming) : ''}" placeholder="مثال: كبسولة قبل الغداء بـ 20 دقيقة..." class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" />
+            </div>
+
+            <div>
+              <label class="block text-xs font-bold text-slate-600 mb-1">ملاحظة إضافية للمريضة (اختياري)</label>
+              <input name="note" type="text" value="${isEdit ? escapeHtml(existingMed.note || '') : ''}" placeholder="مثال: مع شرب 3 لتر ماء يومياً وتجنب القهوة بعدها بساعة" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" />
+            </div>
+
+            <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button type="button" data-action="close-modal" class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-sm font-bold">إلغاء</button>
+              <button type="submit" class="bg-sky-600 hover:bg-sky-700 text-white px-6 py-2.5 rounded-xl text-sm font-extrabold">حفظ وإظهار بصفحة المريضة</button>
+            </div>
+          </form>
+        `);
+      }
+
       // =========================================================================
-      // PRINT PRESCRIPTION
+      // PRINT PRESCRIPTION (SINGLE CLEAN A4 PAGE — ZERO BLANK PAGE)
       // =========================================================================
       function printPatientPrescription(patient) {
         const printArea = document.getElementById('printArea');
         if (!printArea || !patient) return;
         const currentW = getCurrentWeight(patient);
         const bmi = calculateBMI(currentW, patient.height);
+        const ibw = calculateIdealWeight(patient.height, patient.gender, currentW);
         const latestPlan = patient.dietPlans && patient.dietPlans.length > 0 ? patient.dietPlans[patient.dietPlans.length - 1] : null;
+        const allMeds = [
+          ...((patient.prescribedMeds || []).map(m => ({ name: m.name, dose: m.timing + (m.note ? ' — ' + m.note : '') }))),
+          ...((latestPlan && latestPlan.meds) || [])
+        ];
+
         printArea.innerHTML = `
-          <div style="font-family:'Cairo',sans-serif;direction:rtl;color:#0f172a;max-width:800px;margin:0 auto;">
-            <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:3px solid #059669;padding-bottom:14px;margin-bottom:18px;">
-              <div><h1 style="margin:0;font-size:24px;font-weight:800;color:#059669;">${CLINIC.doctorName}</h1><p style="margin:2px 0 0;font-size:14px;font-weight:600;color:#334155;">${CLINIC.specialty}</p></div>
-              <div style="text-align:left;font-size:13px;"><p style="margin:0;font-weight:700;">واتساب / اتصال:</p><p style="margin:2px 0 0;font-size:16px;font-weight:800;color:#059669;" dir="ltr">${CLINIC.phone}</p><p style="margin:4px 0 0;font-size:11px;color:#64748b;">${todayISO()}</p></div>
+          <div style="font-family:'Cairo',sans-serif;direction:rtl;color:#0f172a;width:100%;max-width:194mm;margin:0 auto;box-sizing:border-box;">
+            <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2.5px solid #059669;padding-bottom:8px;margin-bottom:10px;">
+              <div>
+                <h1 style="margin:0;font-size:20px;font-weight:800;color:#059669;line-height:1.2;">${CLINIC.doctorName}</h1>
+                <p style="margin:2px 0 0;font-size:12px;font-weight:600;color:#334155;">${CLINIC.specialty}</p>
+              </div>
+              <div style="text-align:left;font-size:11.5px;line-height:1.35;">
+                <div style="font-weight:700;color:#334155;">واتساب / اتصال: <span style="font-size:14px;font-weight:800;color:#059669;" dir="ltr">${CLINIC.phone}</span></div>
+                <div style="color:#64748b;">التاريخ: ${todayISO()}</div>
+              </div>
             </div>
-            <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:12px;padding:12px 16px;margin-bottom:16px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px;font-size:13px;">
-              <div><strong>الاسم:</strong> ${escapeHtml(patient.name)}</div><div><strong>السن:</strong> ${patient.age} سنة</div><div><strong>البرنامج:</strong> ${escapeHtml(patient.type)}</div>
-              <div><strong>الوزن الحالي:</strong> ${currentW} كجم</div><div><strong>المستهدف:</strong> ${patient.targetWeight} كجم</div><div><strong>BMI:</strong> ${bmi.value} (${bmi.label})</div>
+
+            <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:8px 12px;margin-bottom:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:6px;font-size:11.5px;">
+              <div><strong>الاسم:</strong> ${escapeHtml(patient.name)}</div>
+              <div><strong>السن / الطول:</strong> ${patient.age} سنة • ${patient.height} سم</div>
+              <div><strong>البرنامج:</strong> ${escapeHtml(patient.type)}</div>
+              <div><strong>الوزن الحالي:</strong> ${currentW} كجم</div>
+              <div><strong>المثالي / الهدف:</strong> ${ibw.ideal ? ibw.ideal + ' كجم' : patient.targetWeight + ' كجم'}</div>
+              <div><strong>BMI:</strong> ${bmi.value} (${bmi.label})</div>
             </div>
+
             ${latestPlan ? `
-              <h2 style="font-size:16px;font-weight:800;color:#059669;margin:0 0 10px;">النظام الغذائي (الأسبوع ${latestPlan.week})</h2>
-              <table style="width:100%;border-collapse:collapse;margin-bottom:16px;font-size:13px;">
-                <tr><td style="width:110px;padding:10px;border:1px solid #cbd5e1;background:#fef3c7;font-weight:800;">الإفطار</td><td style="padding:10px;border:1px solid #cbd5e1;white-space:pre-line;">${escapeHtml(latestPlan.breakfast)}</td></tr>
-                <tr><td style="padding:10px;border:1px solid #cbd5e1;background:#d1fae5;font-weight:800;">الغداء</td><td style="padding:10px;border:1px solid #cbd5e1;white-space:pre-line;">${escapeHtml(latestPlan.lunch)}</td></tr>
-                <tr><td style="padding:10px;border:1px solid #cbd5e1;background:#e0f2fe;font-weight:800;">العشاء</td><td style="padding:10px;border:1px solid #cbd5e1;white-space:pre-line;">${escapeHtml(latestPlan.dinner)}</td></tr>
-                <tr><td style="padding:10px;border:1px solid #cbd5e1;background:#f3e8ff;font-weight:800;">السناكس</td><td style="padding:10px;border:1px solid #cbd5e1;white-space:pre-line;">${escapeHtml(latestPlan.snacks || '—')}</td></tr>
+              <h2 style="font-size:14px;font-weight:800;color:#059669;margin:0 0 6px;">النظام الغذائي (الأسبوع ${latestPlan.week})</h2>
+              <table style="width:100%;border-collapse:collapse;margin-bottom:10px;font-size:11.5px;line-height:1.45;">
+                <tr><td style="width:85px;padding:7px 8px;border:1px solid #cbd5e1;background:#fef3c7;font-weight:800;">الإفطار</td><td style="padding:7px 9px;border:1px solid #cbd5e1;white-space:pre-line;">${escapeHtml(latestPlan.breakfast)}</td></tr>
+                <tr><td style="padding:7px 8px;border:1px solid #cbd5e1;background:#d1fae5;font-weight:800;">الغداء</td><td style="padding:7px 9px;border:1px solid #cbd5e1;white-space:pre-line;">${escapeHtml(latestPlan.lunch)}</td></tr>
+                <tr><td style="padding:7px 8px;border:1px solid #cbd5e1;background:#e0f2fe;font-weight:800;">العشاء</td><td style="padding:7px 9px;border:1px solid #cbd5e1;white-space:pre-line;">${escapeHtml(latestPlan.dinner)}</td></tr>
+                <tr><td style="padding:7px 8px;border:1px solid #cbd5e1;background:#f3e8ff;font-weight:800;">السناكس</td><td style="padding:7px 9px;border:1px solid #cbd5e1;white-space:pre-line;">${escapeHtml(latestPlan.snacks || '—')}</td></tr>
               </table>
-              ${latestPlan.meds && latestPlan.meds.length > 0 ? `<h2 style="font-size:16px;font-weight:800;color:#0284c7;margin:0 0 8px;">الأدوية والمكملات</h2><ul style="margin:0 0 16px;padding-right:20px;font-size:13px;">${latestPlan.meds.map(m => `<li><strong>${escapeHtml(m.name)}:</strong> ${escapeHtml(m.dose)}</li>`).join('')}</ul>` : ''}
-              ${latestPlan.instructions ? `<div style="background:#f8fafc;border-right:4px solid #059669;padding:10px 14px;font-size:13px;"><strong>تعليمات عامة:</strong><p style="margin:4px 0 0;white-space:pre-line;">${escapeHtml(latestPlan.instructions)}</p></div>` : ''}
-            ` : '<p>لا يوجد نظام غذائي مسجل بعد.</p>'}
+            ` : '<p style="font-size:12px;margin:6px 0;">لا يوجد نظام غذائي مسجل بعد.</p>'}
+
+            ${allMeds.length > 0 ? `
+              <h2 style="font-size:14px;font-weight:800;color:#0284c7;margin:0 0 5px;">الأدوية والمكملات ومواعيدها</h2>
+              <ul style="margin:0 0 10px;padding-right:18px;font-size:11.5px;line-height:1.5;">
+                ${allMeds.map(m => `<li style="margin-bottom:3px;"><strong>${escapeHtml(m.name)}:</strong> ${escapeHtml(m.dose)}</li>`).join('')}
+              </ul>
+            ` : ''}
+
+            ${latestPlan && latestPlan.instructions ? `
+              <div style="background:#f8fafc;border-right:3.5px solid #059669;padding:7px 11px;font-size:11.5px;line-height:1.45;">
+                <strong>تعليمات عامة:</strong>
+                <p style="margin:3px 0 0;white-space:pre-line;">${escapeHtml(latestPlan.instructions)}</p>
+              </div>
+            ` : ''}
           </div>
         `;
-        window.print();
+        window.onafterprint = () => { printArea.innerHTML = ''; };
+        setTimeout(() => window.print(), 60);
       }
 
       // =========================================================================
@@ -3936,6 +4569,36 @@
         } else if (action === 'lock-followup') {
           const p = state.patients.find(x => x.id === btn.dataset.id);
           if (p) { p.followUpUnlocked = false; savePatientToCloud(p); showToast('تم قفل المتابعة', 'info'); render(); }
+        } else if (action === 'apply-ideal-target') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          const ideal = Number(btn.dataset.ideal);
+          if (p && ideal > 0) {
+            p.targetWeight = ideal;
+            savePatientToCloud(p);
+            showToast(`تم اعتماد الوزن المثالي (${ideal} كجم) كهدف للحالة 🎯`, 'success');
+            render();
+          }
+        } else if (action === 'use-ideal-in-form') {
+          const targetInp = document.getElementById('patientTargetWeightInput');
+          if (targetInp && btn.dataset.ideal) {
+            targetInp.value = btn.dataset.ideal;
+            showToast(`تم ضبط الوزن المستهدف إلى ${btn.dataset.ideal} كجم`, 'success');
+          }
+        } else if (action === 'open-prescribe-store-med-modal') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) openPrescribeStoreMedModal(p, null);
+        } else if (action === 'edit-prescribed-med') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          const med = p && (p.prescribedMeds || []).find(m => m.id === btn.dataset.medId);
+          if (p && med) openPrescribeStoreMedModal(p, med);
+        } else if (action === 'delete-prescribed-med') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) {
+            p.prescribedMeds = (p.prescribedMeds || []).filter(m => m.id !== btn.dataset.medId);
+            savePatientToCloud(p);
+            showToast('تم حذف الدواء من صفحة المريضة', 'info');
+            render();
+          }
         } else if (action === 'open-diet-modal') {
           const p = state.patients.find(x => x.id === btn.dataset.id);
           if (p) openDietPlanModal(p, { copyPrevious: btn.dataset.copy === 'true' });
@@ -4104,6 +4767,18 @@
           updateDirectSalePreview();
         } else if (e.target.id === 'directSalePriceInput') {
           updateDirectSalePreview();
+        } else if (e.target.id === 'patientHeightInput' || e.target.id === 'patientInitWeightInput') {
+          const form = document.getElementById('patientForm');
+          const hint = document.getElementById('idealWeightLiveHint');
+          if (form && hint) {
+            const h = form.querySelector('[name="height"]')?.value;
+            const g = form.querySelector('[name="gender"]')?.value;
+            const w = form.querySelector('[name="initialWeight"]')?.value;
+            const ibw = calculateIdealWeight(h, g, w);
+            hint.innerHTML = ibw.ideal
+              ? `<span>🎯 <strong>الوزن المثالي المتوقع علمياً: ${ibw.ideal} كجم</strong> (النطاق الصحي: ${ibw.minHealthy} – ${ibw.maxHealthy} كجم)</span><button type="button" data-action="use-ideal-in-form" data-ideal="${ibw.ideal}" class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px]">اعتماده كهدف</button>`
+              : `<span>أدخلي الطول والنوع لحساب الوزن المثالي المتوقع تلقائياً.</span>`;
+          }
         }
       });
 
@@ -4164,6 +4839,41 @@
           }
         } else if (e.target.id === 'statusFilterSelect') {
           state.filterStatus = e.target.value; render();
+        } else if (e.target.id === 'prescribeProductSelect') {
+          const prod = state.products.find(pr => pr.id === e.target.value);
+          if (prod) {
+            const imgEl = document.getElementById('prescribeProductImg');
+            const titleEl = document.getElementById('prescribeProductTitle');
+            const benEl = document.getElementById('prescribeProductBenefits');
+            const timingSel = document.getElementById('prescribeTimingSelect');
+            const customWrap = document.getElementById('prescribeCustomTimingWrap');
+            if (imgEl) imgEl.src = prod.image || BOX_IMAGES.emerald;
+            if (titleEl) titleEl.textContent = prod.name;
+            if (benEl) benEl.textContent = prod.benefits || prod.subtitle || '';
+            if (timingSel) {
+              const opts = getTimingOptionsForProduct(prod);
+              timingSel.innerHTML = opts.map(t => `<option value="${escapeHtml(t)}">⏰ ${escapeHtml(t)}</option>`).join('') + `<option value="__custom__">✍️ كتابة موعد / جرعة مخصصة...</option>`;
+            }
+            if (customWrap) customWrap.classList.add('hidden');
+          }
+        } else if (e.target.id === 'prescribeTimingSelect') {
+          const customWrap = document.getElementById('prescribeCustomTimingWrap');
+          if (customWrap) {
+            if (e.target.value === '__custom__') customWrap.classList.remove('hidden');
+            else customWrap.classList.add('hidden');
+          }
+        } else if (e.target.name === 'gender' && e.target.closest('#patientForm')) {
+          const form = document.getElementById('patientForm');
+          const hint = document.getElementById('idealWeightLiveHint');
+          if (form && hint) {
+            const h = form.querySelector('[name="height"]')?.value;
+            const g = form.querySelector('[name="gender"]')?.value;
+            const w = form.querySelector('[name="initialWeight"]')?.value;
+            const ibw = calculateIdealWeight(h, g, w);
+            hint.innerHTML = ibw.ideal
+              ? `<span>🎯 <strong>الوزن المثالي المتوقع علمياً: ${ibw.ideal} كجم</strong> (النطاق الصحي: ${ibw.minHealthy} – ${ibw.maxHealthy} كجم)</span><button type="button" data-action="use-ideal-in-form" data-ideal="${ibw.ideal}" class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px]">اعتماده كهدف</button>`
+              : `<span>أدخلي الطول والنوع لحساب الوزن المثالي المتوقع تلقائياً.</span>`;
+          }
         } else if (e.target.id === 'productImageUpload') {
           const file = e.target.files && e.target.files[0];
           if (!file) return;
@@ -4339,6 +5049,7 @@
             height: Number(fd.get('height')) || 160,
             initialWeight: Number(fd.get('initialWeight')) || 70,
             targetWeight: Number(fd.get('targetWeight')) || 65,
+            subscriptionDays: Number(fd.get('subscriptionDays')) || 7,
             chronicDiseases: chronicChips,
             otherDiseases: String(fd.get('otherDiseases') || '').trim(),
             permanentMeds: permRows
@@ -4348,18 +5059,60 @@
             const idx = state.patients.findIndex(x => x.id === editId);
             if (idx !== -1) { state.patients[idx] = { ...state.patients[idx], ...payload }; savePatientToCloud(state.patients[idx]); }
           } else {
-            const newP = { id: generateId('PT'), token: generateToken(), createdAt: new Date().toISOString(), ...payload, followUpUnlocked: false, payments: [], followUps: [{ id: generateId('FU'), week: 1, date: todayISO(), weight: payload.initialWeight, waist: '', abdomen: '', hips: '', arm: '', thigh: '', notes: 'التسجيل الأولي', source: 'العيادة' }], dietPlans: [] };
+            const newP = { id: generateId('PT'), token: generateToken(), createdAt: new Date().toISOString(), subscriptionStartDate: todayISO(), prescribedMeds: [], ...payload, followUpUnlocked: true, payments: [], followUps: [{ id: generateId('FU'), week: 1, date: todayISO(), weight: payload.initialWeight, waist: '', abdomen: '', hips: '', arm: '', thigh: '', notes: 'التسجيل الأولي', source: 'العيادة' }], dietPlans: [] };
             state.patients.unshift(newP); state.selectedPatientId = newP.id; savePatientToCloud(newP);
           }
           closeModal(); showToast('تم حفظ بيانات الحالة بنجاح', 'success'); render();
         } else if (form.id === 'unlockFollowUpForm') {
           const p = state.patients.find(x => x.id === form.dataset.id);
           if (!p) return;
+          const subDays = Number(document.getElementById('subscriptionDaysSelect')?.value || 7);
+          const subStart = String(document.getElementById('subscriptionStartInput')?.value || todayISO());
           const amount = Number(document.getElementById('feeAmountInput')?.value || 0);
           const note = (document.getElementById('feeNoteInput')?.value || '').trim();
-          p.followUpUnlocked = true; p.payments = p.payments || [];
-          p.payments.push({ id: generateId('PAY'), date: todayISO(), amount, note: note || 'رسوم متابعة أسبوعية' });
-          savePatientToCloud(p); showToast('تم تأكيد الدفع وفتح المتابعة للحالة فوراً 🔓', 'success'); render();
+          p.subscriptionDays = subDays;
+          p.subscriptionStartDate = subStart;
+          p.followUpUnlocked = true;
+          p.payments = p.payments || [];
+          if (amount > 0) {
+            p.payments.push({ id: generateId('PAY'), date: todayISO(), amount, note: note || `اشتراك متابعة (${getSubscriptionLabel(subDays)})` });
+          }
+          savePatientToCloud(p);
+          showToast(`تم تفعيل اشتراك ${getSubscriptionLabel(subDays)} وفتح المتابعة بنجاح 🔓`, 'success');
+          render();
+        } else if (form.id === 'prescribeStoreMedForm') {
+          const p = state.patients.find(x => x.id === form.dataset.patientId);
+          if (!p) return;
+          const fd = new FormData(form);
+          const prod = state.products.find(pr => pr.id === String(fd.get('productId') || ''));
+          if (!prod) return;
+          const timingSelVal = String(fd.get('timingSelect') || '');
+          const timing = timingSelVal === '__custom__' ? String(fd.get('customTiming') || '').trim() : timingSelVal;
+          if (!timing) { showToast('يرجى تحديد موعد الجرعة', 'warning'); return; }
+          const note = String(fd.get('note') || '').trim();
+          const editMedId = form.dataset.editMedId;
+          const medObj = {
+            id: editMedId || generateId('PMD'),
+            productId: prod.id,
+            name: prod.name,
+            category: prod.category,
+            image: prod.image,
+            timing,
+            note,
+            benefits: prod.benefits || prod.subtitle || '',
+            prescribedAt: todayISO()
+          };
+          p.prescribedMeds = p.prescribedMeds || [];
+          if (editMedId) {
+            const idx = p.prescribedMeds.findIndex(m => m.id === editMedId);
+            if (idx !== -1) p.prescribedMeds[idx] = medObj;
+          } else {
+            p.prescribedMeds.push(medObj);
+          }
+          savePatientToCloud(p);
+          closeModal();
+          showToast(`تم إضافة "${prod.name}" إلى صفحة "${p.name}" بنجاح 💊`, 'success');
+          render();
         } else if (form.id === 'dietTemplateForm') {
           const fd = new FormData(form);
           const editId = form.dataset.editId;
@@ -4446,7 +5199,8 @@
           savePatientToCloud(p); closeModal(); showToast('تم حفظ القياس الأسبوعي', 'success'); render();
         } else if (form.id === 'patientSubmitFollowUpForm') {
           const p = getActivePortalPatient();
-          if (!p || p.token !== form.dataset.token || !p.followUpUnlocked) return;
+          const sub = p ? getSubscriptionStatus(p) : null;
+          if (!p || p.token !== form.dataset.token || !(p.followUpUnlocked || (sub && (sub.isWeighInDay || sub.isFinalDay)))) return;
           const fd = new FormData(form);
           const nextWeek = (p.followUps && p.followUps.length > 0) ? p.followUps[p.followUps.length - 1].week + 1 : 1;
           p.followUps = p.followUps || [];
