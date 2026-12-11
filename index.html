@@ -1043,6 +1043,7 @@
         portalMode: 'admin', // 'admin' | 'patient' | 'store'
         adminMainTab: 'patients', // 'patients' | 'inventory' | 'analytics'
         patientPortalTab: 'profile', // 'profile' | 'store'
+        patientSelectedDietWeek: 'all',
         patientPortalToken: null,
         patientPortalLoading: false,
         patientPortalRecord: null,
@@ -3176,20 +3177,26 @@
                 <button type="button" data-action="open-diet-modal" data-id="${p.id}" data-copy="false" class="btn-primary px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5"><i data-lucide="plus" class="w-4 h-4"></i> نظام غذائي جديد</button>
               </div>
             </div>
-            ${plans.length === 0 ? `<div class="card-soft p-10 text-center text-slate-500 text-sm">لا توجد أنظمة مسجلة بعد.</div>` : plans.slice().reverse().map((plan, idx) => `
-              <div class="card-soft p-5 space-y-4 ${idx === 0 ? 'ring-2 ring-emerald-500/40' : ''}">
+            ${plans.length === 0 ? `<div class="card-soft p-10 text-center text-slate-500 text-sm">لا توجد أنظمة مسجلة بعد.</div>` : plans.slice().sort((a, b) => (Number(a.week) || 0) - (Number(b.week) || 0)).map((plan) => {
+              const isVisible = plan.visibleToPatient !== false;
+              return `
+              <div class="card-soft p-5 space-y-4 ${isVisible ? 'ring-2 ring-emerald-500/40' : 'opacity-80 border-dashed'}">
                 <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="px-3 py-1 rounded-xl bg-emerald-600 text-white text-xs font-extrabold">أسبوع ${plan.week}</span>
-                    ${idx === 0 ? '<span class="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-bold">النشط حالياً</span>' : ''}
+                    ${plan.title ? `<span class="text-xs font-extrabold text-slate-700">${escapeHtml(plan.title)}</span>` : ''}
                     <span class="text-xs text-slate-500">${escapeHtml(plan.date)}</span>
                   </div>
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button type="button" data-action="toggle-diet-plan-visibility" data-id="${p.id}" data-plan-id="${plan.id}" class="px-3 py-1 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 border transition ${isVisible ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-300'}">
+                      <i data-lucide="${isVisible ? 'eye' : 'eye-off'}" class="w-3.5 h-3.5"></i>
+                      <span>${isVisible ? 'معروض للمريضة' : 'مخفي عن المريضة'}</span>
+                    </button>
                     <a href="https://wa.me/${formatPhoneForWhatsApp(p.phone)}?text=${encodeURIComponent(buildWhatsAppDietText(plan, p.name))}" target="_blank" rel="noopener noreferrer" class="px-3 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold inline-flex items-center gap-1">
                       <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
                       <span>إرسال واتساب</span>
                     </a>
-                    <button type="button" data-action="edit-diet-plan" data-id="${p.id}" data-plan-id="${plan.id}" class="text-xs font-bold text-sky-700">تعديل</button>
+                    <button type="button" data-action="edit-diet-plan" data-id="${p.id}" data-plan-id="${plan.id}" class="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-xs font-bold text-sky-700">تعديل</button>
                   </div>
                 </div>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
@@ -3208,7 +3215,7 @@
                   </div>
                 ` : ''}
               </div>
-            `).join('')}
+            `; }).join('')}
           </div>
         `;
       }
@@ -3489,33 +3496,70 @@
             `}
           </section>
 
-          <section class="card-soft p-5 sm:p-6 space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-              <div>
-                <h3 class="font-extrabold text-slate-800 text-lg">نظامك الغذائي والأدوية الحالية</h3>
-                ${latestPlan ? `<p class="text-xs text-slate-500">الأسبوع ${latestPlan.week} • ${escapeHtml(latestPlan.date)}</p>` : ''}
-              </div>
-              <button type="button" data-action="set-patient-portal-tab" data-tab="store" class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition">
-                <i data-lucide="shopping-bag" class="w-3.5 h-3.5"></i>
-                <span>اطلبي أدويتك من الستور</span>
-              </button>
-            </div>
-            ${latestPlan ? `
-              <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
-                <div class="bg-amber-50/70 border border-amber-200 rounded-xl p-4"><h4 class="text-xs font-extrabold text-amber-800 mb-1">الإفطار</h4><p class="whitespace-pre-line">${escapeHtml(latestPlan.breakfast)}</p></div>
-                <div class="bg-emerald-50/70 border border-emerald-200 rounded-xl p-4"><h4 class="text-xs font-extrabold text-emerald-800 mb-1">الغداء</h4><p class="whitespace-pre-line">${escapeHtml(latestPlan.lunch)}</p></div>
-                <div class="bg-sky-50/70 border border-sky-200 rounded-xl p-4"><h4 class="text-xs font-extrabold text-sky-800 mb-1">العشاء</h4><p class="whitespace-pre-line">${escapeHtml(latestPlan.dinner)}</p></div>
-                <div class="bg-purple-50/70 border border-purple-200 rounded-xl p-4"><h4 class="text-xs font-extrabold text-purple-800 mb-1">السناكس</h4><p class="whitespace-pre-line">${escapeHtml(latestPlan.snacks || '—')}</p></div>
-              </div>
-              ${latestPlan.instructions ? `<div class="bg-slate-50 border border-slate-200 rounded-xl p-4 text-sm"><strong class="text-xs block mb-1">التعليمات العامة:</strong>${escapeHtml(latestPlan.instructions)}</div>` : ''}
-              ${latestPlan.meds && latestPlan.meds.length > 0 ? `
-                <div class="bg-sky-50/50 border border-sky-200 rounded-xl p-4 space-y-2">
-                  <h4 class="text-xs font-extrabold text-sky-800">الأدوية والمكملات الموصوفة</h4>
-                  ${latestPlan.meds.map(m => `<div class="bg-white rounded-xl px-3.5 py-2.5 border border-sky-100 flex justify-between text-sm"><span class="font-bold">${escapeHtml(m.name)}</span><span class="text-sky-700 font-semibold text-xs">${escapeHtml(m.dose)}</span></div>`).join('')}
+          ${(() => {
+            const visiblePlans = (patient.dietPlans || [])
+              .filter(pl => pl.visibleToPatient !== false)
+              .slice()
+              .sort((a, b) => (Number(a.week) || 0) - (Number(b.week) || 0));
+            const selectedWk = state.patientSelectedDietWeek || 'all';
+            const shownPlans = selectedWk === 'all'
+              ? visiblePlans
+              : visiblePlans.filter(pl => String(pl.week) === String(selectedWk));
+            const plansToRender = shownPlans.length > 0 ? shownPlans : visiblePlans;
+
+            return `
+              <section class="card-soft p-5 sm:p-6 space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                  <div>
+                    <h3 class="font-extrabold text-slate-800 text-lg">أنظمتكِ الغذائية المتاحة (${visiblePlans.length} ${visiblePlans.length === 1 ? 'أسبوع' : 'أسابيع'})</h3>
+                    <p class="text-xs text-slate-500">مرتبة من الأسبوع الأول إلى الأخير حسب ما حددته ${CLINIC.doctorName}.</p>
+                  </div>
+                  <button type="button" data-action="set-patient-portal-tab" data-tab="store" class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition">
+                    <i data-lucide="shopping-bag" class="w-3.5 h-3.5"></i>
+                    <span>اطلبي أدويتكِ من الستور</span>
+                  </button>
                 </div>
-              ` : ''}
-            ` : `<p class="text-sm text-slate-500 text-center py-6">سيتم إضافة نظامك الغذائي قريباً.</p>`}
-          </section>
+
+                ${visiblePlans.length > 1 ? `
+                  <div class="flex flex-wrap items-center gap-1.5 pb-1">
+                    <button type="button" data-action="select-patient-diet-week" data-week="all" class="px-3 py-1.5 rounded-xl text-xs font-extrabold border transition ${selectedWk === 'all' ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs' : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'}">كل الأسابيع (${visiblePlans.length})</button>
+                    ${visiblePlans.map(pl => `
+                      <button type="button" data-action="select-patient-diet-week" data-week="${pl.week}" class="px-3 py-1.5 rounded-xl text-xs font-extrabold border transition ${String(selectedWk) === String(pl.week) ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs' : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50'}">الأسبوع ${pl.week}</button>
+                    `).join('')}
+                  </div>
+                ` : ''}
+
+                ${plansToRender.length > 0 ? `
+                  <div class="space-y-5">
+                    ${plansToRender.map(plan => `
+                      <div class="rounded-2xl border-2 border-emerald-100 bg-white p-4 sm:p-5 space-y-3.5 shadow-xs">
+                        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <span class="px-3 py-1 rounded-xl bg-emerald-600 text-white text-xs font-extrabold">الأسبوع ${plan.week}</span>
+                            ${plan.title ? `<span class="text-xs sm:text-sm font-extrabold text-slate-800">${escapeHtml(plan.title)}</span>` : ''}
+                          </div>
+                          <span class="text-xs text-slate-500 font-semibold">${escapeHtml(plan.date || '')}</span>
+                        </div>
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                          <div class="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5"><h4 class="text-xs font-extrabold text-amber-800 mb-1">الإفطار</h4><p class="whitespace-pre-line">${escapeHtml(plan.breakfast)}</p></div>
+                          <div class="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5"><h4 class="text-xs font-extrabold text-emerald-800 mb-1">الغداء</h4><p class="whitespace-pre-line">${escapeHtml(plan.lunch)}</p></div>
+                          <div class="bg-sky-50/70 border border-sky-200 rounded-xl p-3.5"><h4 class="text-xs font-extrabold text-sky-800 mb-1">العشاء</h4><p class="whitespace-pre-line">${escapeHtml(plan.dinner)}</p></div>
+                          <div class="bg-purple-50/70 border border-purple-200 rounded-xl p-3.5"><h4 class="text-xs font-extrabold text-purple-800 mb-1">السناكس</h4><p class="whitespace-pre-line">${escapeHtml(plan.snacks || '—')}</p></div>
+                        </div>
+                        ${plan.instructions ? `<div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-sm"><strong class="text-xs block mb-1">التعليمات العامة:</strong><p class="whitespace-pre-line">${escapeHtml(plan.instructions)}</p></div>` : ''}
+                        ${plan.meds && plan.meds.length > 0 ? `
+                          <div class="bg-sky-50/50 border border-sky-200 rounded-xl p-3.5 space-y-2">
+                            <h4 class="text-xs font-extrabold text-sky-800">أدوية ومكملات الأسبوع ${plan.week}</h4>
+                            ${plan.meds.map(m => `<div class="bg-white rounded-xl px-3 py-2 border border-sky-100 flex justify-between text-xs sm:text-sm"><span class="font-bold">${escapeHtml(m.name)}</span><span class="text-sky-700 font-semibold text-xs">${escapeHtml(m.dose)}</span></div>`).join('')}
+                          </div>
+                        ` : ''}
+                      </div>
+                    `).join('')}
+                  </div>
+                ` : `<p class="text-sm text-slate-500 text-center py-6">سيتم إضافة نظامك الغذائي قريباً.</p>`}
+              </section>
+            `;
+          })()}
 
           <section class="card-soft p-5 sm:p-6">
             <h3 class="font-extrabold text-slate-800 text-base mb-3">منحنى تطور وزنك</h3>
@@ -4209,9 +4253,13 @@
               </div>
               <div id="dietMedsContainer" class="space-y-2">${medsRowsHtml}</div>
             </div>
+            <label class="flex items-center gap-2.5 text-xs sm:text-sm font-extrabold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3 cursor-pointer">
+              <input name="visibleToPatient" type="checkbox" ${(!editPlan || editPlan.visibleToPatient !== false) ? 'checked' : ''} class="w-4 h-4 rounded text-emerald-600" />
+              <span>👁️ عرض هذا الأسبوع للمريضة في صفحتها (نشط ومرئي)</span>
+            </label>
             <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
               <button type="button" data-action="close-modal" class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-sm font-bold">إلغاء</button>
-              <button type="submit" class="btn-primary px-6 py-2.5 rounded-xl text-sm font-extrabold">حفظ ونشر للحالة</button>
+              <button type="submit" class="btn-primary px-6 py-2.5 rounded-xl text-sm font-extrabold">حفظ وعرض للمريضة</button>
             </div>
           </form>
         `);
@@ -4295,7 +4343,11 @@
               <div><label class="block text-xs font-bold text-purple-800 mb-1">السناكس</label><textarea name="snacks" rows="2" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs">${escapeHtml(tpl.snacks || '')}</textarea></div>
             </div>
             <div><label class="block text-xs font-bold mb-1">التعليمات العامة</label><textarea name="instructions" rows="2" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs">${escapeHtml(tpl.instructions || '')}</textarea></div>
-            <label class="flex items-center gap-2 text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-3 cursor-pointer">
+            <label class="flex items-center gap-2 text-xs font-extrabold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl p-3 cursor-pointer">
+              <input name="visibleToPatient" type="checkbox" checked class="w-4 h-4 rounded text-emerald-600" />
+              <span>👁️ عرض هذا الأسبوع للمريضة في صفحتها فوراً (نشط ومرئي)</span>
+            </label>
+            <label class="flex items-center gap-2 text-xs font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-xl p-3 cursor-pointer">
               <input name="alsoOpenWhatsApp" type="checkbox" checked class="rounded text-emerald-600" />
               <span>فتح رسالة واتساب جاهزة بالنظام لإرسالها للمريضة فور الحفظ أيضاً</span>
             </label>
@@ -4743,6 +4795,18 @@
         } else if (action === 'edit-diet-plan') {
           const p = state.patients.find(x => x.id === btn.dataset.id);
           if (p) openDietPlanModal(p, { editPlanId: btn.dataset.planId });
+        } else if (action === 'toggle-diet-plan-visibility') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          const plan = p && (p.dietPlans || []).find(pl => pl.id === btn.dataset.planId);
+          if (p && plan) {
+            plan.visibleToPatient = (plan.visibleToPatient === false);
+            savePatientToCloud(p);
+            showToast(plan.visibleToPatient ? `تم عرض الأسبوع ${plan.week} في صفحة المريضة 👁️` : `تم إخفاء الأسبوع ${plan.week} عن صفحة المريضة`, 'success');
+            render();
+          }
+        } else if (action === 'select-patient-diet-week') {
+          state.patientSelectedDietWeek = btn.dataset.week || 'all';
+          render();
         } else if (action === 'open-add-followup-modal') {
           const p = state.patients.find(x => x.id === btn.dataset.id);
           if (p) openAddFollowUpModal(p);
@@ -5313,6 +5377,7 @@
             dinner: String(fd.get('dinner') || '').trim(),
             snacks: String(fd.get('snacks') || '').trim(),
             instructions: String(fd.get('instructions') || '').trim(),
+            visibleToPatient: fd.get('visibleToPatient') === 'on',
             meds: []
           };
           p.dietPlans = p.dietPlans || [];
@@ -5345,7 +5410,7 @@
             const dose = (row.querySelector('[name="dietMedDose"]')?.value || '').trim();
             return name ? { id: generateId('DM'), name, dose } : null;
           }).filter(Boolean);
-          const planObj = { id: editPlanId || generateId('DP'), week: Number(fd.get('week')) || 1, date: String(fd.get('date') || todayISO()), breakfast: String(fd.get('breakfast') || '').trim(), lunch: String(fd.get('lunch') || '').trim(), dinner: String(fd.get('dinner') || '').trim(), snacks: String(fd.get('snacks') || '').trim(), instructions: String(fd.get('instructions') || '').trim(), meds };
+          const planObj = { id: editPlanId || generateId('DP'), week: Number(fd.get('week')) || 1, date: String(fd.get('date') || todayISO()), breakfast: String(fd.get('breakfast') || '').trim(), lunch: String(fd.get('lunch') || '').trim(), dinner: String(fd.get('dinner') || '').trim(), snacks: String(fd.get('snacks') || '').trim(), instructions: String(fd.get('instructions') || '').trim(), visibleToPatient: fd.get('visibleToPatient') === 'on', meds };
           p.dietPlans = p.dietPlans || [];
           if (editPlanId) { const idx = p.dietPlans.findIndex(pl => pl.id === editPlanId); if (idx !== -1) p.dietPlans[idx] = planObj; }
           else p.dietPlans.push(planObj);
