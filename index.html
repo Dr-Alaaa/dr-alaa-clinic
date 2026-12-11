@@ -170,6 +170,7 @@
 
       const STORAGE_KEYS = {
         PATIENTS: 'dr_alaa_clinic_patients_v1',
+        PATIENTS_BACKUP: 'dr_alaa_clinic_patients_permanent_backup',
         PRODUCTS: 'dr_alaa_clinic_products_v6',
         ORDERS: 'dr_alaa_clinic_orders_v1',
         DIET_TEMPLATES: 'dr_alaa_clinic_diet_templates_v1',
@@ -1105,6 +1106,27 @@
         }
       }
 
+      function normalizePatientRecord(raw) {
+        if (!raw || typeof raw !== 'object') return raw;
+        return {
+          ...raw,
+          chronicDiseases: Array.isArray(raw.chronicDiseases) ? raw.chronicDiseases : [],
+          permanentMeds: Array.isArray(raw.permanentMeds) ? raw.permanentMeds : [],
+          prescribedMeds: Array.isArray(raw.prescribedMeds) ? raw.prescribedMeds : [],
+          payments: Array.isArray(raw.payments) ? raw.payments : [],
+          followUps: Array.isArray(raw.followUps) ? raw.followUps : [],
+          dietPlans: Array.isArray(raw.dietPlans) ? raw.dietPlans : [],
+          subscriptionDays: Number(raw.subscriptionDays) || 7
+        };
+      }
+
+      function persistPatientsLocally(list) {
+        safeSet(STORAGE_KEYS.PATIENTS, list);
+        if (Array.isArray(list) && list.length > 0) {
+          safeSet(STORAGE_KEYS.PATIENTS_BACKUP, list);
+        }
+      }
+
       function subscribeAllPatientsCloud() {
         if (!db) return;
         if (unsubPatientsList) { unsubPatientsList(); unsubPatientsList = null; }
@@ -1115,11 +1137,28 @@
               const cloudList = [];
               snapshot.forEach((doc) => {
                 const data = doc.data();
-                if (data) cloudList.push({ ...data, token: data.token || doc.id });
+                if (data) cloudList.push(normalizePatientRecord({ ...data, token: data.token || doc.id }));
               });
-              cloudList.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-              state.patients = cloudList;
-              safeSet(STORAGE_KEYS.PATIENTS, state.patients);
+
+              // NEVER wipe locally saved patients if cloud snapshot is empty on first connect
+              if (cloudList.length === 0 && Array.isArray(state.patients) && state.patients.length > 0) {
+                const realLocal = state.patients.filter(p => !String(p.id || '').startsWith('PT-100'));
+                if (realLocal.length > 0) {
+                  realLocal.forEach(p => {
+                    if (p.token) db.collection('patients').doc(p.token).set(p, { merge: true }).catch(() => {});
+                  });
+                }
+                render();
+                return;
+              }
+
+              // Merge safely: keep all cloud records + preserve any unsynced local-only real patients
+              const cloudTokens = new Set(cloudList.map(p => p.token));
+              const unsyncedLocal = (state.patients || []).filter(p => p && p.token && !cloudTokens.has(p.token) && p._unsyncedLocal);
+              const merged = [...cloudList, ...unsyncedLocal.map(normalizePatientRecord)];
+              merged.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+              state.patients = merged;
+              persistPatientsLocally(state.patients);
               render();
             },
             (err) => {
@@ -1191,10 +1230,12 @@
                 const data = doc.data();
                 if (data) list.push({ ...data, id: data.id || doc.id });
               });
-              list.sort((a, b) => String(b.createdAt || b.date || '').localeCompare(String(a.createdAt || a.date || '')));
-              state.orders = list;
-              safeSet(STORAGE_KEYS.ORDERS, state.orders);
-              render();
+              if (list.length > 0) {
+                list.sort((a, b) => String(b.createdAt || b.date || '').localeCompare(String(a.createdAt || a.date || '')));
+                state.orders = list;
+                safeSet(STORAGE_KEYS.ORDERS, state.orders);
+                render();
+              }
             },
             () => {}
           );
@@ -1225,20 +1266,33 @@
       }
 
       function savePatientToCloud(patient) {
-        safeSet(STORAGE_KEYS.PATIENTS, state.patients);
+        if (patient) patient.updatedAt = new Date().toISOString();
+        persistPatientsLocally(state.patients);
         if (db && patient && patient.token) {
-          db.collection('patients').doc(patient.token).set(patient).catch((err) => {
+          const cleanCopy = { ...patient };
+          delete cleanCopy._unsyncedLocal;
+          db.collection('patients').doc(patient.token).set(cleanCopy, { merge: true }).then(() => {
+            if (patient._unsyncedLocal) {
+              delete patient._unsyncedLocal;
+              persistPatientsLocally(state.patients);
+            }
+          }).catch((err) => {
+            patient._unsyncedLocal = true;
+            persistPatientsLocally(state.patients);
             if (err && err.code === 'permission-denied') {
               state.cloudStatus = 'permission_error';
-              showToast('تم الحفظ محلياً — يرجى تحديث Firestore Rules ليعمل الحفظ السحابي', 'warning');
+              showToast('تم الحفظ محلياً بأمان — يرجى مراجعة قواعد Firestore للمزامنة السحابية', 'warning');
               render();
             }
           });
+        } else if (patient) {
+          patient._unsyncedLocal = true;
+          persistPatientsLocally(state.patients);
         }
       }
 
       function deletePatientFromCloud(token) {
-        safeSet(STORAGE_KEYS.PATIENTS, state.patients);
+        persistPatientsLocally(state.patients);
         if (db && token) db.collection('patients').doc(token).delete().catch(() => {});
       }
 
@@ -1284,8 +1338,15 @@
 
       function initState() {
         const savedPatients = safeGet(STORAGE_KEYS.PATIENTS, null);
-        state.patients = (Array.isArray(savedPatients) && savedPatients.length > 0) ? savedPatients : createSamplePatients();
-        safeSet(STORAGE_KEYS.PATIENTS, state.patients);
+        const backupPatients = safeGet(STORAGE_KEYS.PATIENTS_BACKUP, null);
+        if (Array.isArray(savedPatients) && savedPatients.length > 0) {
+          state.patients = savedPatients.map(normalizePatientRecord);
+        } else if (Array.isArray(backupPatients) && backupPatients.length > 0) {
+          state.patients = backupPatients.map(normalizePatientRecord);
+        } else {
+          state.patients = createSamplePatients().map(normalizePatientRecord);
+        }
+        persistPatientsLocally(state.patients);
 
         const savedProducts = safeGet(STORAGE_KEYS.PRODUCTS, null);
         state.products = (Array.isArray(savedProducts) && savedProducts.length > 0) ? savedProducts : createSampleProducts();
@@ -3157,20 +3218,51 @@
         const totalPaid = payments.reduce((acc, item) => acc + (Number(item.amount) || 0), 0);
         return `
           <div class="card-soft overflow-hidden">
-            <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-              <h3 class="font-extrabold text-slate-800 text-base">سجل رسوم المتابعة</h3>
-              <span class="px-4 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 font-extrabold text-sm">الإجمالي: ${totalPaid} ج.م</span>
+            <div class="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 class="font-extrabold text-slate-800 text-base">سجل رسوم المتابعة</h3>
+                <p class="text-xs text-slate-500 mt-0.5">يمكنكِ إضافة أو تعديل أو حذف أي دفعة، وتنعكس التعديلات فوراً في الإحصائيات والأرباح.</p>
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="px-3.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 font-extrabold text-xs sm:text-sm border border-emerald-200">الإجمالي: ${totalPaid} ج.م</span>
+                <button type="button" data-action="open-payment-modal" data-id="${p.id}" class="btn-primary px-3.5 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5">
+                  <i data-lucide="plus" class="w-4 h-4"></i>
+                  <span>إضافة رسم</span>
+                </button>
+              </div>
             </div>
-            <table class="w-full text-right text-sm">
-              <thead class="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
-                <tr><th class="px-5 py-3">التاريخ</th><th class="px-5 py-3">المبلغ</th><th class="px-5 py-3">الملاحظة</th></tr>
-              </thead>
-              <tbody class="divide-y divide-slate-100">
-                ${payments.length === 0 ? `<tr><td colspan="3" class="px-5 py-8 text-center text-slate-400">لا توجد مدفوعات بعد.</td></tr>` : payments.slice().reverse().map(pay => `
-                  <tr><td class="px-5 py-3 text-slate-600">${escapeHtml(pay.date)}</td><td class="px-5 py-3 font-extrabold text-emerald-700">${pay.amount} ج.م</td><td class="px-5 py-3">${escapeHtml(pay.note || 'رسوم متابعة')}</td></tr>
-                `).join('')}
-              </tbody>
-            </table>
+            <div class="overflow-x-auto">
+              <table class="w-full text-right text-sm">
+                <thead class="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                  <tr>
+                    <th class="px-5 py-3">التاريخ</th>
+                    <th class="px-5 py-3">المبلغ</th>
+                    <th class="px-5 py-3">الملاحظة</th>
+                    <th class="px-5 py-3 text-center">إجراءات</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${payments.length === 0 ? `<tr><td colspan="4" class="px-5 py-8 text-center text-slate-400">لا توجد مدفوعات مسجلة بعد.</td></tr>` : payments.slice().reverse().map(pay => `
+                    <tr class="hover:bg-slate-50/70">
+                      <td class="px-5 py-3 text-slate-600 whitespace-nowrap">${escapeHtml(pay.date)}</td>
+                      <td class="px-5 py-3 font-extrabold text-emerald-700 whitespace-nowrap">${pay.amount} ج.م</td>
+                      <td class="px-5 py-3 text-slate-700">${escapeHtml(pay.note || 'رسوم متابعة')}</td>
+                      <td class="px-5 py-3">
+                        <div class="flex items-center justify-center gap-1.5">
+                          <button type="button" data-action="edit-payment" data-id="${p.id}" data-pay-id="${escapeHtml(pay.id)}" class="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 text-xs font-bold inline-flex items-center gap-1">
+                            <i data-lucide="edit-3" class="w-3.5 h-3.5"></i>
+                            <span>تعديل</span>
+                          </button>
+                          <button type="button" data-action="delete-payment" data-id="${p.id}" data-pay-id="${escapeHtml(pay.id)}" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600" title="حذف الدفعة">
+                            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
           </div>
         `;
       }
@@ -4345,6 +4437,37 @@
         `);
       }
 
+      function openPaymentFormModal(patient, existingPay) {
+        const isEdit = Boolean(existingPay);
+        const pay = existingPay || { date: todayISO(), amount: 150, note: 'رسوم متابعة أسبوعية' };
+        openModal(`
+          <div class="px-6 py-4 bg-emerald-700 text-white flex items-center justify-between">
+            <h3 class="font-extrabold text-base">${isEdit ? 'تعديل دفعة في سجل الرسوم' : 'إضافة رسم جديد للمريضة'}</h3>
+            <button type="button" data-action="close-modal" class="p-1 rounded-lg hover:bg-white/15"><i data-lucide="x" class="w-5 h-5"></i></button>
+          </div>
+          <form id="paymentRecordForm" data-patient-id="${patient.id}" data-pay-id="${isEdit ? escapeHtml(pay.id) : ''}" class="p-6 space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">التاريخ *</label>
+                <input name="date" type="date" required value="${escapeHtml(pay.date || todayISO())}" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-bold" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">المبلغ (ج.م) *</label>
+                <input name="amount" type="number" min="0" step="1" required value="${Number(pay.amount) || 0}" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-extrabold text-emerald-800" />
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">الملاحظة / طريقة الدفع</label>
+              <input name="note" type="text" value="${escapeHtml(pay.note || '')}" placeholder="مثال: متابعة الأسبوع الرابع — فودافون كاش" class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" />
+            </div>
+            <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button type="button" data-action="close-modal" class="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-sm font-bold">إلغاء</button>
+              <button type="submit" class="btn-primary px-6 py-2.5 rounded-xl text-sm font-extrabold">${isEdit ? 'حفظ التعديل' : 'إضافة للسجل'}</button>
+            </div>
+          </form>
+        `);
+      }
+
       function openPrescribeStoreMedModal(patient, existingMed) {
         const isEdit = Boolean(existingMed);
         const firstProd = (isEdit && state.products.find(pr => pr.id === existingMed.productId)) || state.products[0];
@@ -4597,6 +4720,21 @@
             p.prescribedMeds = (p.prescribedMeds || []).filter(m => m.id !== btn.dataset.medId);
             savePatientToCloud(p);
             showToast('تم حذف الدواء من صفحة المريضة', 'info');
+            render();
+          }
+        } else if (action === 'open-payment-modal') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) openPaymentFormModal(p, null);
+        } else if (action === 'edit-payment') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          const pay = p && (p.payments || []).find(item => item.id === btn.dataset.payId);
+          if (p && pay) openPaymentFormModal(p, pay);
+        } else if (action === 'delete-payment') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) {
+            p.payments = (p.payments || []).filter(item => item.id !== btn.dataset.payId);
+            savePatientToCloud(p);
+            showToast('تم حذف الدفعة وتحديث إجمالي الرسوم', 'info');
             render();
           }
         } else if (action === 'open-diet-modal') {
@@ -5079,6 +5217,28 @@
           }
           savePatientToCloud(p);
           showToast(`تم تفعيل اشتراك ${getSubscriptionLabel(subDays)} وفتح المتابعة بنجاح 🔓`, 'success');
+          render();
+        } else if (form.id === 'paymentRecordForm') {
+          const p = state.patients.find(x => x.id === form.dataset.patientId);
+          if (!p) return;
+          const fd = new FormData(form);
+          const payId = form.dataset.payId;
+          const payObj = {
+            id: payId || generateId('PAY'),
+            date: String(fd.get('date') || todayISO()),
+            amount: roundMoney(fd.get('amount')),
+            note: String(fd.get('note') || '').trim() || 'رسوم متابعة'
+          };
+          p.payments = p.payments || [];
+          if (payId) {
+            const idx = p.payments.findIndex(item => item.id === payId);
+            if (idx !== -1) p.payments[idx] = payObj;
+          } else {
+            p.payments.push(payObj);
+          }
+          savePatientToCloud(p);
+          closeModal();
+          showToast(payId ? 'تم تعديل سجل الرسوم بنجاح ✅' : 'تمت إضافة الرسم الجديد بنجاح ✅', 'success');
           render();
         } else if (form.id === 'prescribeStoreMedForm') {
           const p = state.patients.find(x => x.id === form.dataset.patientId);
