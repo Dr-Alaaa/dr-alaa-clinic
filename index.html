@@ -1083,6 +1083,176 @@
       let unsubProducts = null;
       let unsubOrders = null;
       let unsubDietTemplates = null;
+      let unsubCategories = null;
+      let unsubBundles = null;
+      let persistenceAttempted = false;
+      const DELETED_IDS_KEY = 'dr_alaa_clinic_deleted_ids_v1';
+
+      function getDeletedIdMap() {
+        const raw = safeGet(DELETED_IDS_KEY, {});
+        return (raw && typeof raw === 'object') ? raw : {};
+      }
+
+      function markDeletedId(collectionKey, id) {
+        if (!id) return;
+        const map = getDeletedIdMap();
+        const arr = Array.isArray(map[collectionKey]) ? map[collectionKey] : [];
+        if (!arr.includes(id)) arr.push(id);
+        map[collectionKey] = arr.slice(-200);
+        safeSet(DELETED_IDS_KEY, map);
+      }
+
+      function unmarkDeletedId(collectionKey, id) {
+        if (!id) return;
+        const map = getDeletedIdMap();
+        if (Array.isArray(map[collectionKey]) && map[collectionKey].includes(id)) {
+          map[collectionKey] = map[collectionKey].filter(x => x !== id);
+          safeSet(DELETED_IDS_KEY, map);
+        }
+      }
+
+      function sanitizeForFirestore(val) {
+        if (val === undefined) return null;
+        if (val === null) return null;
+        if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+        if (typeof val !== 'object') return val;
+        if (Array.isArray(val)) {
+          return val.filter(item => item !== undefined).map(sanitizeForFirestore);
+        }
+        const out = {};
+        Object.keys(val).forEach((k) => {
+          if (k === '_unsyncedLocal') return;
+          const v = val[k];
+          if (v === undefined) return;
+          out[k] = sanitizeForFirestore(v);
+        });
+        return out;
+      }
+
+      function preparePatientForCloud(patient) {
+        const copy = sanitizeForFirestore(patient);
+        if (Array.isArray(copy.prescribedMeds)) {
+          copy.prescribedMeds = copy.prescribedMeds.map(m => {
+            if (m && m.productId && typeof m.image === 'string' && m.image.startsWith('data:image/')) {
+              const slim = { ...m };
+              delete slim.image;
+              return slim;
+            }
+            return m;
+          });
+        }
+        return copy;
+      }
+
+      function safeSetProducts(list) {
+        if (safeSet(STORAGE_KEYS.PRODUCTS, list)) return true;
+        // Fallback when localStorage quota is tight: strip built-in data URLs (rehydrated on load by id)
+        try {
+          const sampleIds = new Set(createSampleProducts().map(p => p.id));
+          const slim = (list || []).map(p => {
+            if (p && sampleIds.has(p.id) && typeof p.image === 'string' && p.image.startsWith('data:image/')) {
+              return { ...p, image: '__BUILTIN__' };
+            }
+            return p;
+          });
+          return safeSet(STORAGE_KEYS.PRODUCTS, slim);
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function rehydrateProductImages(list) {
+        const sampleMap = new Map(createSampleProducts().map(p => [p.id, p.image]));
+        return (list || []).map(p => {
+          if (p && (!p.image || p.image === '__BUILTIN__') && sampleMap.has(p.id)) {
+            return { ...p, image: sampleMap.get(p.id) };
+          }
+          return p;
+        });
+      }
+
+      function mergeCloudCollection(cloudList, localList, deletedKey) {
+        const deletedSet = new Set(Array.isArray(getDeletedIdMap()[deletedKey]) ? getDeletedIdMap()[deletedKey] : []);
+        const byId = new Map();
+        (localList || []).forEach(item => {
+          if (item && item.id && !deletedSet.has(item.id)) byId.set(item.id, item);
+        });
+        (cloudList || []).forEach(item => {
+          if (item && item.id && !deletedSet.has(item.id)) byId.set(item.id, item);
+        });
+        return Array.from(byId.values());
+      }
+
+      function getPendingSyncCount() {
+        const pCount = (state.patients || []).filter(x => x && x._unsyncedLocal).length;
+        const oCount = (state.orders || []).filter(x => x && x._unsyncedLocal).length;
+        const prCount = (state.products || []).filter(x => x && x._unsyncedLocal).length;
+        return pCount + oCount + prCount;
+      }
+
+      function flushPendingLocalToCloud() {
+        if (!db) return;
+        (state.patients || []).filter(p => p && p.token && p._unsyncedLocal).forEach(p => savePatientToCloud(p));
+        (state.orders || []).filter(o => o && o.id && o._unsyncedLocal).forEach(o => saveOrderToCloud(o));
+        (state.products || []).filter(pr => pr && pr.id && pr._unsyncedLocal).forEach(pr => saveProductToCloud(pr));
+        (state.bundles || []).filter(b => b && b.id && b._unsyncedLocal).forEach(b => saveBundleToCloud(b));
+        (state.dietTemplates || []).filter(t => t && t.id && t._unsyncedLocal).forEach(t => saveDietTemplateToCloud(t));
+      }
+
+      async function syncAllDataToCloud() {
+        if (!db) {
+          initFirebaseEngine();
+          if (!db) {
+            showToast('تعذر الاتصال بـ Firebase حالياً — تحقق من الإنترنت وإعدادات المشروع', 'warning');
+            return;
+          }
+        }
+        showToast('جاري مزامنة ورفع كل البيانات إلى Firebase...', 'info');
+        let okCount = 0;
+        let errCount = 0;
+        const pushDoc = async (col, docId, payload) => {
+          try {
+            const clean = sanitizeForFirestore(payload);
+            await db.collection(col).doc(String(docId)).set(clean, { merge: true });
+            okCount++;
+          } catch (e) {
+            errCount++;
+          }
+        };
+
+        const tasks = [];
+        (state.patients || []).forEach(p => {
+          if (p && p.token) tasks.push(pushDoc('patients', p.token, preparePatientForCloud(p)));
+        });
+        (state.products || []).forEach(pr => {
+          if (pr && pr.id) tasks.push(pushDoc('inventory_products', pr.id, pr));
+        });
+        (state.orders || []).forEach(o => {
+          if (o && o.id) tasks.push(pushDoc('store_orders', o.id, o));
+        });
+        (state.dietTemplates || []).forEach(t => {
+          if (t && t.id) tasks.push(pushDoc('diet_templates', t.id, t));
+        });
+        (state.bundles || []).forEach(b => {
+          if (b && b.id) tasks.push(pushDoc('store_bundles', b.id, b));
+        });
+        tasks.push(pushDoc('clinic_settings', 'product_categories', { list: getAllProductCategories(), updatedAt: new Date().toISOString() }));
+
+        await Promise.all(tasks);
+        if (errCount === 0) {
+          (state.patients || []).forEach(p => { if (p) delete p._unsyncedLocal; });
+          (state.orders || []).forEach(o => { if (o) delete o._unsyncedLocal; });
+          (state.products || []).forEach(pr => { if (pr) delete pr._unsyncedLocal; });
+          persistPatientsLocally(state.patients);
+          safeSet(STORAGE_KEYS.ORDERS, state.orders);
+          safeSetProducts(state.products);
+          state.cloudStatus = 'connected';
+          showToast(`تم رفع ومزامنة ${okCount} سجل بنجاح إلى Firebase ☁️✅`, 'success');
+        } else {
+          showToast(`تمت مزامنة ${okCount} سجل، وتعذر رفع ${errCount} سجل — راجع قواعد Firestore أو الاتصال`, 'warning');
+        }
+        render();
+      }
 
       function initFirebaseEngine() {
         const cfg = state.firebaseConfig || DEFAULT_FIREBASE_CONFIG;
@@ -1095,6 +1265,11 @@
             window.firebase.initializeApp(cfg);
           }
           db = window.firebase.firestore();
+
+          if (!persistenceAttempted && typeof db.enablePersistence === 'function') {
+            persistenceAttempted = true;
+            db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
+          }
 
           db.collection('clinic_settings').doc('admin').get().then((docSnap) => {
             if (docSnap.exists && docSnap.data() && docSnap.data().password) {
@@ -1112,7 +1287,8 @@
             subscribeSinglePatientCloud(state.patientPortalToken);
           } else if (state.portalMode !== 'store') {
             subscribeAllPatientsCloud();
-            subscribeOrdersCloud(); subscribeDietTemplatesCloud();
+            subscribeOrdersCloud();
+            subscribeDietTemplatesCloud();
           }
         } catch (err) {
           db = null;
@@ -1140,8 +1316,10 @@
       }
 
       function persistPatientsLocally(list) {
+        if (!Array.isArray(list)) return;
         safeSet(STORAGE_KEYS.PATIENTS, list);
-        if (Array.isArray(list) && list.length > 0) {
+        const hasRealPatients = list.some(p => p && !String(p.id || '').startsWith('PT-100'));
+        if (list.length > 0 && (hasRealPatients || !safeGet(STORAGE_KEYS.PATIENTS_BACKUP, null))) {
           safeSet(STORAGE_KEYS.PATIENTS_BACKUP, list);
         }
       }
@@ -1164,20 +1342,23 @@
                 const realLocal = state.patients.filter(p => !String(p.id || '').startsWith('PT-100'));
                 if (realLocal.length > 0) {
                   realLocal.forEach(p => {
-                    if (p.token) db.collection('patients').doc(p.token).set(p, { merge: true }).catch(() => {});
+                    if (p.token) savePatientToCloud(p);
                   });
                 }
                 render();
                 return;
               }
 
-              // Merge safely: keep all cloud records + preserve any unsynced local-only real patients
+              // Merge safely: keep all cloud records + preserve & auto-retry any unsynced local-only real patients
               const cloudTokens = new Set(cloudList.map(p => p.token));
               const unsyncedLocal = (state.patients || []).filter(p => p && p.token && !cloudTokens.has(p.token) && p._unsyncedLocal);
               const merged = [...cloudList, ...unsyncedLocal.map(normalizePatientRecord)];
               merged.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
               state.patients = merged;
               persistPatientsLocally(state.patients);
+              if (unsyncedLocal.length > 0) {
+                unsyncedLocal.forEach(p => savePatientToCloud(p));
+              }
               render();
             },
             (err) => {
@@ -1199,14 +1380,15 @@
               state.cloudStatus = 'connected';
               state.patientPortalLoading = false;
               state.patientPortalRecord = docSnap.exists
-                ? { ...docSnap.data(), token: docSnap.id }
-                : (state.patients.find(p => p.token === token) || null);
+                ? normalizePatientRecord({ ...docSnap.data(), token: docSnap.id })
+                : (state.patients.find(p => p.token === token) ? normalizePatientRecord(state.patients.find(p => p.token === token)) : null);
               render();
             },
             () => {
               state.patientPortalLoading = false;
               state.cloudStatus = 'local';
-              state.patientPortalRecord = state.patients.find(p => p.token === token) || null;
+              const localMatch = state.patients.find(p => p.token === token);
+              state.patientPortalRecord = localMatch ? normalizePatientRecord(localMatch) : null;
               render();
             }
           );
@@ -1228,8 +1410,8 @@
                 if (data) list.push({ ...data, id: data.id || doc.id });
               });
               if (list.length > 0) {
-                state.products = list;
-                safeSet(STORAGE_KEYS.PRODUCTS, state.products);
+                state.products = rehydrateProductImages(mergeCloudCollection(list, state.products, 'products'));
+                safeSetProducts(state.products);
                 render();
               }
             },
@@ -1250,9 +1432,13 @@
                 if (data) list.push({ ...data, id: data.id || doc.id });
               });
               if (list.length > 0) {
-                list.sort((a, b) => String(b.createdAt || b.date || '').localeCompare(String(a.createdAt || a.date || '')));
-                state.orders = list;
+                const cloudIds = new Set(list.map(o => o.id));
+                const unsyncedOrders = (state.orders || []).filter(o => o && o.id && !cloudIds.has(o.id) && o._unsyncedLocal);
+                const merged = [...list, ...unsyncedOrders];
+                merged.sort((a, b) => String(b.createdAt || b.date || '').localeCompare(String(a.createdAt || a.date || '')));
+                state.orders = merged;
                 safeSet(STORAGE_KEYS.ORDERS, state.orders);
+                if (unsyncedOrders.length > 0) unsyncedOrders.forEach(o => saveOrderToCloud(o));
                 render();
               }
             },
@@ -1273,8 +1459,9 @@
                 if (data) list.push({ ...data, id: data.id || doc.id });
               });
               if (list.length > 0) {
-                list.sort((a, b) => String(a.id).localeCompare(String(b.id)));
-                state.dietTemplates = list;
+                const merged = mergeCloudCollection(list, state.dietTemplates, 'dietTemplates');
+                merged.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+                state.dietTemplates = merged;
                 safeSet(STORAGE_KEYS.DIET_TEMPLATES, state.dietTemplates);
                 if (state.portalMode === 'admin' && state.isAdminAuthenticated) render();
               }
@@ -1285,34 +1472,49 @@
       }
 
       function savePatientToCloud(patient) {
-        if (patient) patient.updatedAt = new Date().toISOString();
-        persistPatientsLocally(state.patients);
-        if (db && patient && patient.token) {
-          const cleanCopy = { ...patient };
-          delete cleanCopy._unsyncedLocal;
+        if (!patient) return;
+        patient.updatedAt = new Date().toISOString();
+        if (state.portalMode === 'admin' || state.patients.some(x => x && x.token === patient.token)) {
+          persistPatientsLocally(state.patients);
+        }
+        if (db && patient.token) {
+          const cleanCopy = preparePatientForCloud(patient);
+          try {
+            const payloadBytes = new Blob([JSON.stringify(cleanCopy)]).size;
+            if (payloadBytes > 950000) {
+              showToast('تنبيه: حجم ملف المريضة كبير جداً بسبب الصور — يفضل تقليل صور InBody لضمان الحفظ السحابي', 'warning');
+            }
+          } catch (e) {}
           db.collection('patients').doc(patient.token).set(cleanCopy, { merge: true }).then(() => {
             if (patient._unsyncedLocal) {
               delete patient._unsyncedLocal;
-              persistPatientsLocally(state.patients);
+              if (state.portalMode === 'admin') persistPatientsLocally(state.patients);
+              render();
             }
           }).catch((err) => {
             patient._unsyncedLocal = true;
-            persistPatientsLocally(state.patients);
+            if (state.portalMode === 'admin') persistPatientsLocally(state.patients);
             if (err && err.code === 'permission-denied') {
               state.cloudStatus = 'permission_error';
               showToast('تم الحفظ محلياً بأمان — يرجى مراجعة قواعد Firestore للمزامنة السحابية', 'warning');
-              render();
+            } else {
+              showToast('تم الحفظ محلياً وسيتم الرفع تلقائياً إلى Firebase فور استقرار الاتصال ☁️', 'info');
             }
+            render();
           });
-        } else if (patient) {
+        } else {
           patient._unsyncedLocal = true;
-          persistPatientsLocally(state.patients);
+          if (state.portalMode === 'admin') persistPatientsLocally(state.patients);
         }
       }
 
       function deletePatientFromCloud(token) {
         persistPatientsLocally(state.patients);
-        if (db && token) db.collection('patients').doc(token).delete().catch(() => {});
+        if (db && token) {
+          db.collection('patients').doc(token).delete().catch(() => {
+            showToast('تم الحذف محلياً — تعذر الحذف من السحابة حالياً', 'warning');
+          });
+        }
       }
 
       function getAllProductCategories() {
@@ -1327,8 +1529,9 @@
 
       function subscribeProductCategoriesCloud() {
         if (!db) return;
+        if (unsubCategories) { unsubCategories(); unsubCategories = null; }
         try {
-          db.collection('clinic_settings').doc('product_categories').onSnapshot(
+          unsubCategories = db.collection('clinic_settings').doc('product_categories').onSnapshot(
             (docSnap) => {
               if (docSnap.exists && docSnap.data() && Array.isArray(docSnap.data().list) && docSnap.data().list.length > 0) {
                 state.productCategories = docSnap.data().list;
@@ -1346,7 +1549,10 @@
         state.productCategories = clean.length > 0 ? clean : [...PRODUCT_CATEGORIES];
         safeSet(STORAGE_KEYS.PRODUCT_CATEGORIES, state.productCategories);
         if (db) {
-          db.collection('clinic_settings').doc('product_categories').set({ list: state.productCategories, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+          db.collection('clinic_settings').doc('product_categories').set(
+            sanitizeForFirestore({ list: state.productCategories, updatedAt: new Date().toISOString() }),
+            { merge: true }
+          ).catch(() => {});
         }
       }
 
@@ -1375,13 +1581,14 @@
 
       function subscribeBundlesCloud() {
         if (!db) return;
+        if (unsubBundles) { unsubBundles(); unsubBundles = null; }
         try {
-          db.collection('store_bundles').onSnapshot(
+          unsubBundles = db.collection('store_bundles').onSnapshot(
             (snapshot) => {
               const list = [];
               snapshot.forEach(doc => { const d = doc.data(); if (d) list.push({ ...d, id: d.id || doc.id }); });
               if (list.length > 0) {
-                state.bundles = list;
+                state.bundles = mergeCloudCollection(list, state.bundles, 'bundles');
                 safeSet(STORAGE_KEYS.BUNDLES, state.bundles);
                 render();
               }
@@ -1392,44 +1599,71 @@
       }
 
       function saveBundleToCloud(bundle) {
+        if (bundle && bundle.id) unmarkDeletedId('bundles', bundle.id);
         safeSet(STORAGE_KEYS.BUNDLES, state.bundles);
         if (db && bundle && bundle.id) {
-          db.collection('store_bundles').doc(bundle.id).set(bundle, { merge: true }).catch(() => {});
+          db.collection('store_bundles').doc(bundle.id).set(sanitizeForFirestore(bundle), { merge: true }).then(() => {
+            if (bundle._unsyncedLocal) { delete bundle._unsyncedLocal; safeSet(STORAGE_KEYS.BUNDLES, state.bundles); }
+          }).catch(() => {
+            bundle._unsyncedLocal = true;
+            safeSet(STORAGE_KEYS.BUNDLES, state.bundles);
+          });
         }
       }
 
       function deleteBundleFromCloud(bundleId) {
+        markDeletedId('bundles', bundleId);
         safeSet(STORAGE_KEYS.BUNDLES, state.bundles);
         if (db && bundleId) db.collection('store_bundles').doc(bundleId).delete().catch(() => {});
       }
 
       function saveProductToCloud(product) {
-        safeSet(STORAGE_KEYS.PRODUCTS, state.products);
+        if (product && product.id) unmarkDeletedId('products', product.id);
+        safeSetProducts(state.products);
         if (db && product && product.id) {
-          db.collection('inventory_products').doc(product.id).set(product).catch(() => {});
+          db.collection('inventory_products').doc(product.id).set(sanitizeForFirestore(product), { merge: true }).then(() => {
+            if (product._unsyncedLocal) { delete product._unsyncedLocal; safeSetProducts(state.products); }
+          }).catch(() => {
+            product._unsyncedLocal = true;
+            safeSetProducts(state.products);
+            showToast('تم حفظ الصنف محلياً وسيتم رفعه إلى Firebase فور استقرار الاتصال', 'info');
+          });
         }
       }
 
       function deleteProductFromCloud(productId) {
-        safeSet(STORAGE_KEYS.PRODUCTS, state.products);
+        markDeletedId('products', productId);
+        safeSetProducts(state.products);
         if (db && productId) db.collection('inventory_products').doc(productId).delete().catch(() => {});
       }
 
       function saveOrderToCloud(order) {
         safeSet(STORAGE_KEYS.ORDERS, state.orders);
         if (db && order && order.id) {
-          db.collection('store_orders').doc(order.id).set(order).catch(() => {});
+          db.collection('store_orders').doc(order.id).set(sanitizeForFirestore(order), { merge: true }).then(() => {
+            if (order._unsyncedLocal) { delete order._unsyncedLocal; safeSet(STORAGE_KEYS.ORDERS, state.orders); }
+          }).catch(() => {
+            order._unsyncedLocal = true;
+            safeSet(STORAGE_KEYS.ORDERS, state.orders);
+          });
         }
       }
 
       function saveDietTemplateToCloud(tpl) {
+        if (tpl && tpl.id) unmarkDeletedId('dietTemplates', tpl.id);
         safeSet(STORAGE_KEYS.DIET_TEMPLATES, state.dietTemplates);
         if (db && tpl && tpl.id) {
-          db.collection('diet_templates').doc(tpl.id).set(tpl).catch(() => {});
+          db.collection('diet_templates').doc(tpl.id).set(sanitizeForFirestore(tpl), { merge: true }).then(() => {
+            if (tpl._unsyncedLocal) { delete tpl._unsyncedLocal; safeSet(STORAGE_KEYS.DIET_TEMPLATES, state.dietTemplates); }
+          }).catch(() => {
+            tpl._unsyncedLocal = true;
+            safeSet(STORAGE_KEYS.DIET_TEMPLATES, state.dietTemplates);
+          });
         }
       }
 
       function deleteDietTemplateFromCloud(tplId) {
+        markDeletedId('dietTemplates', tplId);
         safeSet(STORAGE_KEYS.DIET_TEMPLATES, state.dietTemplates);
         if (db && tplId) {
           db.collection('diet_templates').doc(tplId).delete().catch(() => {});
@@ -1439,7 +1673,10 @@
       function saveAdminPasswordToCloud(pass) {
         safeSet(STORAGE_KEYS.ADMIN_PASS, pass);
         if (db) {
-          db.collection('clinic_settings').doc('admin').set({ password: pass, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+          db.collection('clinic_settings').doc('admin').set(
+            sanitizeForFirestore({ password: pass, updatedAt: new Date().toISOString() }),
+            { merge: true }
+          ).catch(() => {});
         }
       }
 
@@ -1456,8 +1693,10 @@
         persistPatientsLocally(state.patients);
 
         const savedProducts = safeGet(STORAGE_KEYS.PRODUCTS, null);
-        state.products = (Array.isArray(savedProducts) && savedProducts.length > 0) ? savedProducts : createSampleProducts();
-        safeSet(STORAGE_KEYS.PRODUCTS, state.products);
+        state.products = (Array.isArray(savedProducts) && savedProducts.length > 0)
+          ? rehydrateProductImages(savedProducts)
+          : createSampleProducts();
+        safeSetProducts(state.products);
 
         const savedCats = safeGet(STORAGE_KEYS.PRODUCT_CATEGORIES, null);
         state.productCategories = (Array.isArray(savedCats) && savedCats.length > 0) ? savedCats : [...PRODUCT_CATEGORIES];
@@ -1624,11 +1863,20 @@
 
       function getSubscriptionStatus(patient) {
         const totalDays = Number(patient.subscriptionDays) || 7;
-        let startDate = patient.subscriptionStartDate;
+        const paymentsArr = Array.isArray(patient.payments) ? patient.payments : [];
+        const hasPayments = paymentsArr.length > 0;
+        const validPayDates = paymentsArr
+          .map(pm => String(pm && pm.date ? pm.date : '').slice(0, 10))
+          .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d))
+          .sort();
+        const latestPaymentDate = validPayDates.length > 0 ? validPayDates[validPayDates.length - 1] : '';
+
+        let startDate = patient.subscriptionStartDate ? String(patient.subscriptionStartDate).slice(0, 10) : '';
+        if (latestPaymentDate && (!startDate || latestPaymentDate > startDate)) {
+          startDate = latestPaymentDate;
+        }
         if (!startDate) {
-          if (patient.payments && patient.payments.length > 0) {
-            startDate = patient.payments[patient.payments.length - 1].date;
-          } else if (patient.createdAt) {
+          if (patient.createdAt) {
             startDate = String(patient.createdAt).slice(0, 10);
           } else {
             startDate = todayISO();
@@ -1648,6 +1896,9 @@
 
         const latestFu = (patient.followUps && patient.followUps.length > 0) ? patient.followUps[patient.followUps.length - 1] : null;
         const weighedToday = Boolean(latestFu && latestFu.date === today);
+        const isManuallyLocked = Boolean(patient.manuallyLocked);
+        const isPaidActive = !isExpired && !isManuallyLocked && (Boolean(patient.followUpUnlocked) || hasPayments);
+        const canLogWeightNow = !isManuallyLocked && (Boolean(patient.followUpUnlocked) || isWeighInDay || isFinalDay || (isPaidActive && !weighedToday));
 
         let status = 'active';
         let label = `متبقي ${Math.max(0, daysRemaining)} يوم (اليوم ${elapsedDays} من ${totalDays})`;
@@ -1686,6 +1937,10 @@
           isDayBeforeEnd,
           isWeighInDay,
           weighedToday,
+          hasPayments,
+          isManuallyLocked,
+          isPaidActive,
+          canLogWeightNow,
           status,
           label,
           shortBadge,
@@ -2419,8 +2674,11 @@
       // ADMIN DASHBOARD VIEW (3 MAIN TABS: PATIENTS, INVENTORY, ANALYTICS)
       // =========================================================================
       function renderCloudBadge() {
+        const pending = getPendingSyncCount();
         if (state.cloudStatus === 'connected') {
-          return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"><i data-lucide="cloud-check" class="w-3.5 h-3.5"></i> متصل بسحابة Firebase</span>`;
+          return pending > 0
+            ? `<button type="button" data-action="sync-all-cloud" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100"><i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i> جاري مزامنة ${pending} سجل (اضغط للرفع)</button>`
+            : `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"><i data-lucide="cloud-check" class="w-3.5 h-3.5"></i> متصل بسحابة Firebase</span>`;
         }
         if (state.cloudStatus === 'permission_error') {
           return `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold bg-rose-50 text-rose-700 border border-rose-200"><i data-lucide="shield-alert" class="w-3.5 h-3.5"></i> يلزم تحديث Firestore Rules</span>`;
@@ -2492,7 +2750,7 @@
         const total = state.patients.length;
         const slimming = state.patients.filter(p => p.type === 'تخسيس').length;
         const gain = state.patients.filter(p => p.type === 'نحافة').length;
-        const openFollowUps = state.patients.filter(p => p.followUpUnlocked).length;
+        const openFollowUps = state.patients.filter(p => getSubscriptionStatus(p).isPaidActive || p.followUpUnlocked).length;
 
         const filtered = state.patients.filter(p => {
           const q = state.searchQuery.trim().toLowerCase();
@@ -2500,8 +2758,8 @@
           const matchType = state.filterType === 'all' || p.type === state.filterType;
           const matchStatus =
             state.filterStatus === 'all' ||
-            (state.filterStatus === 'unlocked' && p.followUpUnlocked) ||
-            (state.filterStatus === 'locked' && !p.followUpUnlocked);
+            (state.filterStatus === 'unlocked' && (getSubscriptionStatus(p).isPaidActive || p.followUpUnlocked)) ||
+            (state.filterStatus === 'locked' && !(getSubscriptionStatus(p).isPaidActive || p.followUpUnlocked));
           return matchQ && matchType && matchStatus;
         });
 
@@ -2643,11 +2901,11 @@
               <div class="flex flex-wrap items-center gap-1.5">
                 ${(() => {
                   const sub = getSubscriptionStatus(p);
-                  return `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border ${sub.badgeClass}"><i data-lucide="calendar-clock" class="w-3.5 h-3.5"></i> ${sub.shortBadge}</span>`;
+                  const activeBadge = sub.isPaidActive || p.followUpUnlocked
+                    ? `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i> اشتراك مفعل</span>`
+                    : `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-slate-100 text-slate-600 border border-slate-200"><i data-lucide="lock" class="w-3.5 h-3.5"></i> مقفلة</span>`;
+                  return `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border ${sub.badgeClass}"><i data-lucide="calendar-clock" class="w-3.5 h-3.5"></i> ${sub.shortBadge}</span>${activeBadge}`;
                 })()}
-                ${p.followUpUnlocked
-                  ? `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"><i data-lucide="unlock" class="w-3.5 h-3.5"></i> متابعة مفتوحة</span>`
-                  : `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-slate-100 text-slate-600 border border-slate-200"><i data-lucide="lock" class="w-3.5 h-3.5"></i> مقفلة</span>`}
                 ${hasMedicalAlerts ? `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-600 text-white"><i data-lucide="alert-triangle" class="w-3.5 h-3.5"></i> تنبيه طبي</span>` : ''}
               </div>
 
@@ -3407,7 +3665,8 @@
                       <div class="text-xs bg-white rounded-xl p-2.5 border border-slate-200 space-y-1">
                         <div class="flex justify-between"><span class="text-slate-500">المدة الحالية:</span><strong class="text-slate-800">${sub.durationLabel}</strong></div>
                         <div class="flex justify-between"><span class="text-slate-500">من ${sub.startDate}</span><strong class="text-emerald-700">إلى ${sub.endDate}</strong></div>
-                        <div class="flex justify-between"><span class="text-slate-500">خانة تسجيل الوزن:</span><strong class="${p.followUpUnlocked || sub.isWeighInDay || sub.isFinalDay ? 'text-emerald-700' : 'text-rose-600'}">${p.followUpUnlocked || sub.isWeighInDay || sub.isFinalDay ? '🔓 مفتوحة للمريضة' : '🔒 مقفلة'}</strong></div>
+                        <div class="flex justify-between"><span class="text-slate-500">حالة الاشتراك:</span><strong class="${sub.isPaidActive ? 'text-emerald-700' : 'text-rose-600'}">${sub.isPaidActive ? '✅ مفعل ونشط' : (sub.isExpired ? '⏰ منتهي' : '🔒 غير مفعل')}</strong></div>
+                        <div class="flex justify-between"><span class="text-slate-500">خانة تسجيل الوزن:</span><strong class="${sub.canLogWeightNow ? 'text-emerald-700' : (sub.isPaidActive ? 'text-teal-700' : 'text-rose-600')}">${sub.canLogWeightNow ? '🔓 مفتوحة للمريضة' : (sub.isPaidActive ? '✅ تم تسجيل الوزن اليوم' : '🔒 مقفلة')}</strong></div>
                       </div>
                     </div>
 
@@ -3437,7 +3696,9 @@
                         <i data-lucide="bell" class="w-3.5 h-3.5"></i>
                         <span>${sub.isExpired || sub.isFinalDay ? 'تنبيه انتهاء واتساب' : 'تنبيه اليوم 6 واتساب'}</span>
                       </a>
-                      ${p.followUpUnlocked ? `<button type="button" data-action="lock-followup" data-id="${p.id}" class="py-2 px-2.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-700 text-[11px] font-bold">قفل</button>` : ''}
+                      ${(sub.isPaidActive || p.followUpUnlocked)
+                        ? `<button type="button" data-action="lock-followup" data-id="${p.id}" class="py-2 px-2.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-700 text-[11px] font-bold">قفل</button>`
+                        : `<button type="button" data-action="unlock-followup-quick" data-id="${p.id}" class="py-2 px-2.5 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-[11px] font-bold">تفعيل 🔓</button>`}
                     </div>
                   </div>
                 `;
@@ -3828,7 +4089,7 @@
         const isSlimming = patient.type === 'تخسيس';
         const latestPlan = patient.dietPlans && patient.dietPlans.length > 0 ? patient.dietPlans[patient.dietPlans.length - 1] : null;
         const storeMeds = patient.prescribedMeds || [];
-        const canLogWeightNow = Boolean(patient.followUpUnlocked || sub.isWeighInDay || sub.isFinalDay);
+        const canLogWeightNow = sub.canLogWeightNow;
 
         let subBannerHtml = '';
         if (sub.isWeighInDay) {
@@ -3877,6 +4138,23 @@
                   </div>
                 </div>
                 <a href="https://wa.me/${CLINIC.whatsappIntl}?text=${encodeURIComponent('مرحباً د/ الاء، أود تجديد اشتراك المتابعة. الاسم: ' + patient.name)}" target="_blank" rel="noopener noreferrer" class="shrink-0 bg-rose-600 hover:bg-rose-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold text-center">تجديد الاشتراك واتساب</a>
+              </div>
+            </section>
+          `;
+        } else if (sub.isPaidActive) {
+          subBannerHtml = `
+            <section class="rounded-2xl bg-gradient-to-l from-emerald-50 via-teal-50/70 to-white border-2 border-emerald-400 p-4 sm:p-5 shadow-sm fade-in">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="flex items-start gap-3">
+                  <div class="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0"><i data-lucide="badge-check" class="w-5 h-5"></i></div>
+                  <div>
+                    <h3 class="font-extrabold text-emerald-950 text-sm sm:text-base">✅ اشتراككِ مفعل ونشط (${sub.durationLabel})</h3>
+                    <p class="text-xs sm:text-sm text-emerald-900 mt-0.5 leading-relaxed">
+                      فترة المتابعة الحالية من <strong>${sub.startDate}</strong> حتى <strong>${sub.endDate}</strong> • متبقي <strong>${Math.max(0, sub.daysRemaining)}</strong> ${Math.max(0, sub.daysRemaining) === 1 ? 'يوم' : 'أيام'}.
+                    </p>
+                  </div>
+                </div>
+                <span class="shrink-0 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-extrabold text-center">اشتراك ساري ✓</span>
               </div>
             </section>
           `;
@@ -3994,7 +4272,7 @@
 
           ${prescribedStoreMedsHtml}
 
-          <section id="patientWeighInSection" class="card-soft p-5 sm:p-6 border-2 ${canLogWeightNow ? 'border-emerald-500' : 'border-rose-300 bg-rose-50/30'}">
+          <section id="patientWeighInSection" class="card-soft p-5 sm:p-6 border-2 ${canLogWeightNow ? 'border-emerald-500' : (sub.isPaidActive ? 'border-emerald-300 bg-emerald-50/30' : 'border-rose-300 bg-rose-50/30')}">
             ${canLogWeightNow ? `
               <div class="flex items-center gap-2.5 mb-4">
                 <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0"><i data-lucide="unlock" class="w-5 h-5"></i></div>
@@ -4015,6 +4293,17 @@
                 <div><label class="block text-xs font-bold mb-1">ملاحظاتك للدكتورة</label><textarea name="notes" rows="2" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"></textarea></div>
                 <button type="submit" class="w-full btn-primary py-3 rounded-xl text-sm font-extrabold">إرسال للدكتورة</button>
               </form>
+            ` : (sub.isPaidActive ? `
+              <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                <div class="flex items-start gap-3">
+                  <div class="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0"><i data-lucide="check-circle-2" class="w-5 h-5"></i></div>
+                  <div>
+                    <h3 class="font-extrabold text-emerald-950 text-base">✅ اشتراككِ مفعل وتم تسجيل قياساتكِ اليوم بنجاح</h3>
+                    <p class="text-xs sm:text-sm text-emerald-900/90 mt-1">تم إرسال وزنكِ ومقاساتكِ إلى ${CLINIC.doctorName}. اشتراككِ ساري حتى <strong>${sub.endDate}</strong>، وستُفتح خانة التسجيل تلقائياً في موعد القياس القادم.</p>
+                  </div>
+                </div>
+                <a href="https://wa.me/${CLINIC.whatsappIntl}?text=${encodeURIComponent('مرحباً د/ الاء، قمت بتسجيل وزني اليوم على صفحة المتابعة. الاسم: ' + patient.name)}" target="_blank" rel="noopener noreferrer" class="shrink-0 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold">تواصل واتساب</a>
+              </div>
             ` : `
               <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                 <div class="flex items-start gap-3">
@@ -4026,7 +4315,7 @@
                 </div>
                 <a href="https://wa.me/${CLINIC.whatsappIntl}?text=${encodeURIComponent('مرحباً د/ الاء، أود تأكيد سداد رسوم المتابعة الأسبوعية. الاسم: ' + patient.name)}" target="_blank" rel="noopener noreferrer" class="shrink-0 bg-rose-600 hover:bg-rose-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold">تأكيد السداد واتساب</a>
               </div>
-            `}
+            `)}
           </section>
 
           ${(() => {
@@ -5364,10 +5653,12 @@
             </form>
 
             <div class="pt-4 border-t border-slate-200 space-y-3">
-              <h4 class="text-sm font-extrabold text-slate-800">النسخ الاحتياطي الكامل (الحالات + المخزون + الطلبات)</h4>
+              <h4 class="text-sm font-extrabold text-slate-800">المزامنة السحابية والنسخ الاحتياطي الكامل</h4>
+              <p class="text-xs text-slate-500">يحفظ كل بيانات الحالات، الأنظمة الغذائية، المخزون، الأقسام، الباقات، والطلبات بأمان على Firebase أو كملف احتياطي.</p>
               <div class="flex flex-wrap gap-2">
-                <button type="button" data-action="export-backup" class="bg-sky-600 text-white px-4 py-2 rounded-xl text-xs font-bold">تحميل نسخة احتياطية JSON</button>
-                <label class="bg-slate-100 text-slate-700 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer">استعادة من ملف JSON<input id="importBackupInput" type="file" accept=".json" class="hidden" /></label>
+                <button type="button" data-action="sync-all-cloud" class="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5"><i data-lucide="cloud-upload" class="w-3.5 h-3.5"></i> مزامنة ورفع كل البيانات إلى Firebase الآن</button>
+                <button type="button" data-action="export-backup" class="bg-sky-600 hover:bg-sky-700 text-white px-4 py-2 rounded-xl text-xs font-bold">تحميل نسخة احتياطية JSON</button>
+                <label class="bg-slate-100 hover:bg-slate-200 text-slate-700 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer">استعادة من ملف JSON<input id="importBackupInput" type="file" accept=".json" class="hidden" /></label>
               </div>
             </div>
 
@@ -5663,7 +5954,17 @@
           const r = btn.closest('.perm-med-row, .diet-med-row'); if (r) r.remove();
         } else if (action === 'lock-followup') {
           const p = state.patients.find(x => x.id === btn.dataset.id);
-          if (p) { p.followUpUnlocked = false; savePatientToCloud(p); showToast('تم قفل المتابعة', 'info'); render(); }
+          if (p) { p.followUpUnlocked = false; p.manuallyLocked = true; savePatientToCloud(p); showToast('تم قفل المتابعة يدوياً 🔒', 'info'); render(); }
+        } else if (action === 'unlock-followup-quick') {
+          const p = state.patients.find(x => x.id === btn.dataset.id);
+          if (p) {
+            p.followUpUnlocked = true;
+            p.manuallyLocked = false;
+            if (getSubscriptionStatus(p).isExpired) p.subscriptionStartDate = todayISO();
+            savePatientToCloud(p);
+            showToast('تم تفعيل الاشتراك وفتح المتابعة للمريضة 🔓', 'success');
+            render();
+          }
         } else if (action === 'apply-ideal-target') {
           const p = state.patients.find(x => x.id === btn.dataset.id);
           const ideal = Number(btn.dataset.ideal);
@@ -5973,13 +6274,24 @@
         } else if (action === 'submit-patient-store-order') {
           const pat = getActivePortalPatient();
           if (pat) submitStoreOrder({ token: pat.token, name: pat.name, phone: pat.phone, isPublic: false });
+        } else if (action === 'sync-all-cloud') {
+          syncAllDataToCloud();
         } else if (action === 'export-backup') {
-          const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), patients: state.patients, products: state.products, orders: state.orders }, null, 2)], { type: 'application/json' });
+          const backupPayload = {
+            exportedAt: new Date().toISOString(),
+            patients: state.patients,
+            products: state.products,
+            productCategories: getAllProductCategories(),
+            bundles: state.bundles,
+            orders: state.orders,
+            dietTemplates: state.dietTemplates
+          };
+          const blob = new Blob([JSON.stringify(backupPayload, null, 2)], { type: 'application/json' });
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url; a.download = `dr_alaa_clinic_full_backup_${todayISO()}.json`;
           document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
-          showToast('تم تحميل النسخة الاحتياطية الكاملة', 'success');
+          showToast('تم تحميل النسخة الاحتياطية الكاملة (جميع الأقسام والبيانات) ✅', 'success');
         }
       });
 
@@ -6197,16 +6509,29 @@
             try {
               const parsed = JSON.parse(String(reader.result || '{}'));
               if (Array.isArray(parsed.patients)) {
-                state.patients = parsed.patients;
+                state.patients = parsed.patients.map(normalizePatientRecord);
+                persistPatientsLocally(state.patients);
                 state.patients.forEach(p => savePatientToCloud(p));
               }
               if (Array.isArray(parsed.products)) {
-                state.products = parsed.products;
+                state.products = rehydrateProductImages(parsed.products);
+                safeSetProducts(state.products);
                 state.products.forEach(p => saveProductToCloud(p));
+              }
+              if (Array.isArray(parsed.productCategories) && parsed.productCategories.length > 0) {
+                saveProductCategoriesToCloud(parsed.productCategories);
+              }
+              if (Array.isArray(parsed.bundles)) {
+                state.bundles = parsed.bundles;
+                state.bundles.forEach(b => saveBundleToCloud(b));
               }
               if (Array.isArray(parsed.orders)) {
                 state.orders = parsed.orders;
                 state.orders.forEach(o => saveOrderToCloud(o));
+              }
+              if (Array.isArray(parsed.dietTemplates)) {
+                state.dietTemplates = parsed.dietTemplates;
+                state.dietTemplates.forEach(t => saveDietTemplateToCloud(t));
               }
               closeModal(); showToast('تم استعادة النسخة الاحتياطية بنجاح', 'success'); render();
             } catch (err) {
@@ -6386,6 +6711,7 @@
           p.subscriptionDays = subDays;
           p.subscriptionStartDate = subStart;
           p.followUpUnlocked = true;
+          p.manuallyLocked = false;
           p.payments = p.payments || [];
           if (amount > 0) {
             p.payments.push({ id: generateId('PAY'), date: todayISO(), amount, note: note || `اشتراك متابعة (${getSubscriptionLabel(subDays)})` });
@@ -6410,10 +6736,15 @@
             if (idx !== -1) p.payments[idx] = payObj;
           } else {
             p.payments.push(payObj);
+            p.followUpUnlocked = true;
+            p.manuallyLocked = false;
+            if (!p.subscriptionStartDate || getSubscriptionStatus(p).isExpired || payObj.date > String(p.subscriptionStartDate).slice(0, 10)) {
+              p.subscriptionStartDate = payObj.date;
+            }
           }
           savePatientToCloud(p);
           closeModal();
-          showToast(payId ? 'تم تعديل سجل الرسوم بنجاح ✅' : 'تمت إضافة الرسم الجديد بنجاح ✅', 'success');
+          showToast(payId ? 'تم تعديل سجل الرسوم بنجاح ✅' : 'تم تسجيل الرسم وتفعيل اشتراك المريضة تلقائياً ✅', 'success');
           render();
         } else if (form.id === 'prescribeStoreMedForm') {
           const p = state.patients.find(x => x.id === form.dataset.patientId);
@@ -6605,7 +6936,7 @@
         } else if (form.id === 'patientSubmitFollowUpForm') {
           const p = getActivePortalPatient();
           const sub = p ? getSubscriptionStatus(p) : null;
-          if (!p || p.token !== form.dataset.token || !(p.followUpUnlocked || (sub && (sub.isWeighInDay || sub.isFinalDay)))) return;
+          if (!p || p.token !== form.dataset.token || !(sub && sub.canLogWeightNow)) return;
           const fd = new FormData(form);
           const nextWeek = (p.followUps && p.followUps.length > 0) ? p.followUps[p.followUps.length - 1].week + 1 : 1;
           p.followUps = p.followUps || [];
@@ -6621,7 +6952,8 @@
           const fd = new FormData(form);
           state.firebaseConfig = { ...DEFAULT_FIREBASE_CONFIG, projectId: String(fd.get('projectId') || '').trim(), authDomain: String(fd.get('authDomain') || '').trim(), apiKey: String(fd.get('apiKey') || '').trim() };
           safeSet(STORAGE_KEYS.FIREBASE_CFG, state.firebaseConfig);
-          showToast('تم حفظ إعدادات Firebase', 'success'); closeModal(); render();
+          initFirebaseEngine();
+          showToast('تم حفظ إعدادات Firebase وإعادة الاتصال بالسحابة ☁️', 'success'); closeModal(); render();
         } else if (form.id === 'changePasswordForm') {
           const newPass = String(new FormData(form).get('newPassword') || '').trim();
           if (newPass.length >= 4) { state.adminPassword = newPass; saveAdminPasswordToCloud(newPass); showToast('تم تحديث كلمة المرور', 'success'); closeModal(); }
@@ -6657,6 +6989,11 @@
       window.addEventListener('beforeinstallprompt', (e) => {
         e.preventDefault();
         state.deferredInstallPrompt = e;
+      });
+
+      window.addEventListener('online', () => {
+        if (!db) initFirebaseEngine();
+        flushPendingLocalToCloud();
       });
 
       initState();
